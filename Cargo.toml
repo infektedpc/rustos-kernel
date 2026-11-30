@@ -31,6 +31,12 @@ uart_16550 = "0.4"
 # and the scheduler the timer IRQ drives.
 rustos-interrupts = { path = "../rustos-interrupts" }
 rustos-scheduler = { path = "../rustos-scheduler" }
+# The syscall ABI (Batch 12): the numbers, errnos, names, table
+# shape and handler type the dispatcher uses (see src/syscall.rs),
+# and the IPC mailbox model (see src/ipc.rs) — the single source
+# of truth, shared with rustos-libc and rustos-process.
+rustos-syscall = { path = "../rustos-syscall" }
+rustos-ipc = { path = "../rustos-ipc" }
 # The syscall numbers shared with rustos-libc: rustos-process's
 # syscall table was verified firsthand to be identical to libc's
 # (read 0, write 1, open 2, close 3, yield 24, getpid 39, spawn 57,

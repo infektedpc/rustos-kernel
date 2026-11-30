@@ -19,6 +19,7 @@ pub mod fbcon;
 pub mod fast_syscall;
 pub mod gdt;
 pub mod interrupts;
+pub mod ipc;
 pub mod memory;
 pub mod serial;
 pub mod syscall;

@@ -3,12 +3,16 @@
 //! ## Numbers and registers
 //!
 //! The syscall numbers are **not** defined here: they are re-exported
-//! from `rustos_process::syscall`, whose numbers were verified
-//! firsthand to be identical to `rustos-libc`'s (`read` 0, `write` 1,
-//! `open` 2, `close` 3, `yield` 24, `getpid` 39, `spawn` 57, `exit` 60,
-//! `wait` 61, `uptime` 1000 — the last is RustOS-private, added in
-//! Batch 9 for the shell). The kernel therefore cannot drift from libc — the
-//! numbers come from the same constants the userspace wrappers use.
+//! from `rustos-syscall`, the single source of truth shared with
+//! `rustos-libc` and `rustos-process` (Batch 12). Before Batch 12
+//! they lived in `rustos-process` and were re-exported from there;
+//! the values are unchanged (`read` 0, `write` 1, `open` 2, `close` 3,
+//! `yield` 24, `getpid` 39, `spawn` 57, `exit` 60, `wait` 61,
+//! `uptime` 1000 — the last is RustOS-private, added in Batch 9
+//! for the shell — plus the IPC calls `msg_send` 1001, `msg_recv`
+//! 1002, `msg_try_recv` 1003, added in Batch 12). The kernel
+//! therefore cannot drift from libc — the numbers come from the
+//! same constants the userspace wrappers use.
 //!
 //! The register convention is libc's, not Linux's `int 0x80` one:
 //! `rax` = number, `rdi` = a0, `rsi` = a1, `rdx` = a2, result in `rax`,
@@ -16,6 +20,20 @@
 //! *instruction* with the same registers — the fast entry is
 //! [`crate::fast_syscall`]; this module is the `int 0x80` gate
 //! into the same dispatcher.)
+//!
+//! ## The dispatch table (Batch 12)
+//!
+//! Dispatch is a static table, not a `match`: one row per syscall
+//! — `(number, name, handler)` — sorted by number, looked up with
+//! [`rustos_syscall::lookup`] (binary search). The table shape and
+//! the lookup live in `rustos-syscall`; the handlers live here.
+//! A new syscall slots in by adding one row and one handler
+//! function; the table's sortedness and its agreement with
+//! [`rustos_syscall::ALL_SYSCALLS`] are pinned by tests below, so
+//! the kernel cannot drift from the ABI. Both entry paths
+//! (`int 0x80` and the `syscall` instruction) call the same
+//! [`dispatch`] through [`rustos_syscall_entry`], so a program
+//! behaves identically whichever trap it issues.
 //!
 //! ## The entry path
 //!
@@ -79,6 +97,23 @@
 //! would be a stub; `-ENOSYS` says plainly "not implemented yet".
 //! Unknown numbers also return `-ENOSYS`, never a fault.
 //!
+//! ## IPC (Batch 12)
+//!
+//! * `msg_send` (1001): `dst_pid`, `buf`, `len` — copy a message
+//!   into another task's mailbox ([`crate::ipc`]). Unknown/dead pid
+//!   is `-ESRCH`, a full mailbox is `-EAGAIN`, an empty or over-long
+//!   message is `-EINVAL` (checked before the buffer is read). A
+//!   successful send wakes a receiver blocked on IPC for that pid.
+//! * `msg_recv` (1002): `buf`, `len` — block until a message
+//!   arrives in the caller's mailbox, then copy it out whole.
+//!   The handler loops: `try_recv`, and on empty it parks the
+//!   task (`Blocked` on IPC, reason 3) and switches away; the
+//!   sender's wake reschedules it and the loop re-checks. A buffer
+//!   smaller than the queued message is `-EINVAL` and the message
+//!   stays queued — the handler never blocks on that error.
+//! * `msg_try_recv` (1003): like `msg_recv`, but returns `-EAGAIN`
+//!   at once when the mailbox is empty instead of blocking.
+//!
 //! Pointer validation: a null buffer is `-EFAULT`, a length over 1
 //! MiB is `-EINVAL`, and — since Batch 8 — a buffer from a ring-3
 //! caller is checked against the mapped user regions (see
@@ -110,24 +145,30 @@
 //! ring 0 would `sysret` back into ring 3, so kernel code must
 //! never issue it).
 
+use rustos_syscall::lookup;
 use x86_64::VirtAddr;
 
 /// The syscall trap vector: `int 0x80`.
 pub const SYSCALL_VECTOR: u8 = 0x80;
 
-/// Syscall numbers, re-exported from `rustos-process` so they can
-/// never drift from `rustos-libc` (verified identical firsthand).
-pub use rustos_process::syscall::{
-    FD_STDERR, FD_STDIN, FD_STDOUT, SYS_CLOSE, SYS_EXIT, SYS_GETPID, SYS_OPEN, SYS_READ,
-    SYS_SPAWN, SYS_UPTIME, SYS_WAIT, SYS_WRITE, SYS_YIELD,
+/// Syscall numbers, errnos, and names, re-exported from
+/// `rustos-syscall` (the single source of truth, Batch 12) so
+/// they can never drift from `rustos-libc`.
+pub use rustos_syscall::{
+    syscall_name, ERR_AGAIN, ERR_BADF, ERR_FAULT, ERR_INVAL, ERR_NOSYS, ERR_SRCH, FD_STDERR,
+    FD_STDIN, FD_STDOUT, SYS_CLOSE, SYS_EXIT, SYS_GETPID, SYS_MSG_RECV, SYS_MSG_SEND,
+    SYS_MSG_TRY_RECV, SYS_OPEN, SYS_READ, SYS_SPAWN, SYS_UPTIME, SYS_WAIT, SYS_WRITE, SYS_YIELD,
 };
-/// Errnos, as the negative values the kernel actually returns.
-/// (`rustos-process` defines only the four it needs; `EFAULT` comes
-/// from `rustos-libc`'s `Error::FAULT` = 14.)
-pub use rustos_process::syscall::{ERR_AGAIN, ERR_BADF, ERR_INVAL, ERR_NOSYS};
-
-/// EFAULT: bad address (null buffer). `-14`, matching libc.
-pub const ERR_FAULT: i64 = -14;
+/// What a syscall did, re-exported from `rustos-syscall`:
+/// `Returned` carries the value that goes back in the caller's
+/// `rax`, `Exited` means the calling context is finished and must
+/// never be returned to, `Blocked` means the caller must sleep
+/// until the waited-on event happens. No kernel handler returns
+/// `Blocked` — `msg_recv` blocks inside its handler (see
+/// [`handle_msg_recv`]) and never surfaces it — but the outcome
+/// type is shared with the process model, which returns it for
+/// `wait` on a live child. The entry treats it as impossible.
+pub use rustos_syscall::SyscallOutcome;
 
 /// Maximum buffer length for `read`/`write`. Larger is `-EINVAL`
 /// (same 1 MiB cap as `rustos-process`'s model dispatch).
@@ -136,15 +177,6 @@ pub const MAX_SYSCALL_LEN: usize = 1 << 20;
 /// Pid of the kernel itself (the idle process in the process table).
 /// `getpid` returns this until the first user process exists.
 pub const KERNEL_PID: u32 = 0;
-
-/// What a syscall did. `Returned` carries the value that goes back
-/// in the caller's `rax`; `Exited` means the calling context is
-/// finished and must never be returned to.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum SyscallOutcome {
-    Returned(i64),
-    Exited(i32),
-}
 
 /// The devices a syscall touches, behind a trait so the dispatcher
 /// is host-testable: the real kernel uses [`KernelDevices`], the
@@ -172,6 +204,22 @@ pub trait SyscallDevices {
     /// away and the caller resumes later, in the new task's wake).
     /// With no tasks, or nothing else Ready, just returns.
     fn yield_now(&mut self);
+    /// Send `msg` to `dst_pid`'s mailbox. `Ok(n)` is the bytes
+    /// queued; `Err(-ESRCH)` unknown/dead pid, `Err(-EAGAIN)`
+    /// full mailbox, `Err(-EINVAL)` empty or over-long message.
+    /// A successful send wakes a receiver blocked on IPC for
+    /// that pid ([`crate::ipc::send`]).
+    fn ipc_send(&mut self, dst_pid: u32, msg: &[u8]) -> Result<usize, i64>;
+    /// Copy the oldest message out of the caller's mailbox into
+    /// `buf`. `Ok(n)` is the byte count; `Err(-EAGAIN)` empty
+    /// mailbox, `Err(-EINVAL)` buffer too small (the message
+    /// stays queued), `Err(-ESRCH)` no mailbox.
+    fn ipc_try_recv(&mut self, buf: &mut [u8]) -> Result<usize, i64>;
+    /// Park the current task on IPC and switch away; returns when
+    /// the task is woken and rescheduled (a message is then
+    /// queued, or the handler must check again). With no tasks,
+    /// or nothing else Ready, just returns.
+    fn ipc_block_and_switch(&mut self);
 }
 
 /// Fill `buf` from the two stdin sources, in order: serial bytes
@@ -273,6 +321,11 @@ fn checked_buf_mut(ptr: u64, len: usize, user: bool) -> Result<&'static mut [u8]
 /// `a2`, all effects through `devices`. Pure except for the device
 /// calls, so host tests drive it with a fake device set.
 ///
+/// The lookup is [`rustos_syscall::lookup`] over
+/// [`DISPATCH_TABLE`]: an unknown number is `-ENOSYS`, never a
+/// fault. `devices` is a trait object (`&mut dyn`) so the table
+/// holds one handler type for the real kernel and the host fakes.
+///
 /// Return-value convention: `Returned(n)` with `n >= 0` on success,
 /// `Returned(-errno)` on error, `Exited(code)` for `exit`.
 pub fn dispatch(
@@ -280,67 +333,204 @@ pub fn dispatch(
     a0: u64,
     a1: u64,
     a2: u64,
-    devices: &mut impl SyscallDevices,
+    devices: &mut dyn SyscallDevices,
+) -> SyscallOutcome {
+    match lookup(DISPATCH_TABLE, number) {
+        Some(handler) => handler(a0, a1, a2, devices),
+        None => SyscallOutcome::Returned(ERR_NOSYS),
+    }
+}
+
+/// One handler in the dispatch table: the syscall's register
+/// arguments (`a0`, `a1`, `a2`) plus the devices it acts through.
+/// Written as a higher-ranked fn pointer (see the table doc below)
+/// rather than `SyscallHandler<dyn SyscallDevices>`: a bare `dyn`
+/// in a fn pointer defaults to `+ 'static`, but a handler fn's
+/// `&mut dyn SyscallDevices` argument carries the reference's own
+/// lifetime, and the two do not coerce.
+pub type DispatchHandler =
+    for<'a> fn(u64, u64, u64, &'a mut (dyn SyscallDevices + 'a)) -> SyscallOutcome;
+
+/// The dispatch table: one row per syscall — `(number, name,
+/// handler)` — sorted by number for [`rustos_syscall::lookup`]'s
+/// binary search. A new syscall slots in as one row here and one
+/// handler below; the tests pin that the rows agree with
+/// [`rustos_syscall::ALL_SYSCALLS`] (same numbers, same names, same
+/// order), so the kernel cannot drift from the ABI.
+pub static DISPATCH_TABLE: &[(u64, &str, DispatchHandler)] = &[
+    (SYS_READ, "read", handle_read),
+    (SYS_WRITE, "write", handle_write),
+    (SYS_OPEN, "open", handle_unimplemented),
+    (SYS_CLOSE, "close", handle_unimplemented),
+    (SYS_YIELD, "yield", handle_yield),
+    (SYS_GETPID, "getpid", handle_getpid),
+    (SYS_SPAWN, "spawn", handle_unimplemented),
+    (SYS_EXIT, "exit", handle_exit),
+    (SYS_WAIT, "wait", handle_unimplemented),
+    (SYS_UPTIME, "uptime", handle_uptime),
+    (SYS_MSG_SEND, "msg_send", handle_msg_send),
+    (SYS_MSG_RECV, "msg_recv", handle_msg_recv),
+    (SYS_MSG_TRY_RECV, "msg_try_recv", handle_msg_try_recv),
+];
+
+fn handle_read(a0: u64, a1: u64, a2: u64, devices: &mut dyn SyscallDevices) -> SyscallOutcome {
+    use SyscallOutcome::*;
+    let user = devices.is_user_caller();
+    if a0 != FD_STDIN {
+        return Returned(ERR_BADF);
+    }
+    let len = match checked_len(a2) {
+        Ok(l) => l,
+        Err(e) => return Returned(e),
+    };
+    if len == 0 {
+        return Returned(0);
+    }
+    let buf = match checked_buf_mut(a1, len, user) {
+        Ok(b) => b,
+        Err(e) => return Returned(e),
+    };
+    match devices.read_stdin(buf) {
+        Ok(n) => Returned(n as i64),
+        Err(e) => Returned(e),
+    }
+}
+
+fn handle_write(a0: u64, a1: u64, a2: u64, devices: &mut dyn SyscallDevices) -> SyscallOutcome {
+    use SyscallOutcome::*;
+    let user = devices.is_user_caller();
+    let to_stdout = match a0 {
+        FD_STDOUT => true,
+        FD_STDERR => false,
+        _ => return Returned(ERR_BADF),
+    };
+    let len = match checked_len(a2) {
+        Ok(l) => l,
+        Err(e) => return Returned(e),
+    };
+    if len == 0 {
+        return Returned(0);
+    }
+    let bytes = match checked_buf(a1, len, user) {
+        Ok(b) => b,
+        Err(e) => return Returned(e),
+    };
+    let n = if to_stdout {
+        devices.write_stdout(bytes)
+    } else {
+        devices.write_stderr(bytes)
+    };
+    Returned(n as i64)
+}
+
+fn handle_yield(_a0: u64, _a1: u64, _a2: u64, devices: &mut dyn SyscallDevices) -> SyscallOutcome {
+    devices.yield_now();
+    SyscallOutcome::Returned(0)
+}
+
+fn handle_getpid(_a0: u64, _a1: u64, _a2: u64, devices: &mut dyn SyscallDevices) -> SyscallOutcome {
+    SyscallOutcome::Returned(devices.current_pid() as i64)
+}
+
+fn handle_uptime(_a0: u64, _a1: u64, _a2: u64, devices: &mut dyn SyscallDevices) -> SyscallOutcome {
+    SyscallOutcome::Returned(devices.uptime_ms() as i64)
+}
+
+fn handle_exit(a0: u64, _a1: u64, _a2: u64, _devices: &mut dyn SyscallDevices) -> SyscallOutcome {
+    SyscallOutcome::Exited(a0 as i32)
+}
+
+/// A defined syscall the kernel does not implement yet: `open`
+/// (no filesystem mounted), `close` (no open files), `spawn` and
+/// `wait` (no user processes yet). `-ENOSYS`, never fake success.
+fn handle_unimplemented(
+    _a0: u64,
+    _a1: u64,
+    _a2: u64,
+    _devices: &mut dyn SyscallDevices,
+) -> SyscallOutcome {
+    SyscallOutcome::Returned(ERR_NOSYS)
+}
+
+fn handle_msg_send(
+    a0: u64,
+    a1: u64,
+    a2: u64,
+    devices: &mut dyn SyscallDevices,
 ) -> SyscallOutcome {
     use SyscallOutcome::*;
     let user = devices.is_user_caller();
-    match number {
-        SYS_READ => {
-            if a0 != FD_STDIN {
-                return Returned(ERR_BADF);
-            }
-            let len = match checked_len(a2) {
-                Ok(l) => l,
-                Err(e) => return Returned(e),
-            };
-            if len == 0 {
-                return Returned(0);
-            }
-            let buf = match checked_buf_mut(a1, len, user) {
-                Ok(b) => b,
-                Err(e) => return Returned(e),
-            };
-            match devices.read_stdin(buf) {
-                Ok(n) => Returned(n as i64),
-                Err(e) => Returned(e),
-            }
+    // The IPC cap is checked before the buffer is read: a
+    // message the kernel would reject as too long is `-EINVAL`
+    // without dereferencing anything.
+    let len = match checked_len(a2) {
+        Ok(l) => l,
+        Err(e) => return Returned(e),
+    };
+    if len == 0 || len > rustos_ipc::MAX_MSG_LEN {
+        return Returned(ERR_INVAL);
+    }
+    let bytes = match checked_buf(a1, len, user) {
+        Ok(b) => b,
+        Err(e) => return Returned(e),
+    };
+    match devices.ipc_send(a0 as u32, bytes) {
+        Ok(n) => Returned(n as i64),
+        Err(e) => Returned(e),
+    }
+}
+
+fn handle_msg_try_recv(
+    a0: u64,
+    a1: u64,
+    _a2: u64,
+    devices: &mut dyn SyscallDevices,
+) -> SyscallOutcome {
+    use SyscallOutcome::*;
+    let user = devices.is_user_caller();
+    let len = match checked_len(a1) {
+        Ok(l) => l,
+        Err(e) => return Returned(e),
+    };
+    let buf = match checked_buf_mut(a0, len, user) {
+        Ok(b) => b,
+        Err(e) => return Returned(e),
+    };
+    match devices.ipc_try_recv(buf) {
+        Ok(n) => Returned(n as i64),
+        Err(e) => Returned(e),
+    }
+}
+
+/// `msg_recv`: block until a message arrives, then copy it out
+/// whole. The handler loops: `try_recv`, and on empty it parks
+/// the task and switches away; the sender's wake reschedules it
+/// and the loop re-checks — the send enqueues before waking, so
+/// the message is there on resume. Any error other than empty
+/// (too-small buffer, no mailbox) returns at once, without
+/// blocking: a too-small buffer is a caller bug, not a wait.
+fn handle_msg_recv(
+    a0: u64,
+    a1: u64,
+    _a2: u64,
+    devices: &mut dyn SyscallDevices,
+) -> SyscallOutcome {
+    use SyscallOutcome::*;
+    let user = devices.is_user_caller();
+    let len = match checked_len(a1) {
+        Ok(l) => l,
+        Err(e) => return Returned(e),
+    };
+    let buf = match checked_buf_mut(a0, len, user) {
+        Ok(b) => b,
+        Err(e) => return Returned(e),
+    };
+    loop {
+        match devices.ipc_try_recv(buf) {
+            Ok(n) => return Returned(n as i64),
+            Err(e) if e == ERR_AGAIN => devices.ipc_block_and_switch(),
+            Err(e) => return Returned(e),
         }
-        SYS_WRITE => {
-            let to_stdout = match a0 {
-                FD_STDOUT => true,
-                FD_STDERR => false,
-                _ => return Returned(ERR_BADF),
-            };
-            let len = match checked_len(a2) {
-                Ok(l) => l,
-                Err(e) => return Returned(e),
-            };
-            if len == 0 {
-                return Returned(0);
-            }
-            let bytes = match checked_buf(a1, len, user) {
-                Ok(b) => b,
-                Err(e) => return Returned(e),
-            };
-            let n = if to_stdout {
-                devices.write_stdout(bytes)
-            } else {
-                devices.write_stderr(bytes)
-            };
-            Returned(n as i64)
-        }
-        SYS_YIELD => {
-            devices.yield_now();
-            Returned(0)
-        }
-        SYS_GETPID => Returned(devices.current_pid() as i64),
-        SYS_UPTIME => Returned(devices.uptime_ms() as i64),
-        SYS_EXIT => Exited(a0 as i32),
-        // Defined in the ABI but not implemented by this kernel yet:
-        // open (no filesystem mounted), close (no open files), spawn
-        // and wait (no user processes yet). -ENOSYS, never fake success.
-        SYS_OPEN | SYS_CLOSE | SYS_SPAWN | SYS_WAIT => Returned(ERR_NOSYS),
-        _ => Returned(ERR_NOSYS),
     }
 }
 
@@ -426,6 +616,18 @@ impl SyscallDevices for KernelDevices {
     fn yield_now(&mut self) {
         crate::interrupts::scheduler_yield();
     }
+
+    fn ipc_send(&mut self, dst_pid: u32, msg: &[u8]) -> Result<usize, i64> {
+        crate::ipc::send(dst_pid, msg)
+    }
+
+    fn ipc_try_recv(&mut self, buf: &mut [u8]) -> Result<usize, i64> {
+        crate::ipc::try_recv(self.current_pid(), buf)
+    }
+
+    fn ipc_block_and_switch(&mut self) {
+        crate::interrupts::scheduler_block_ipc();
+    }
 }
 
 /// The Rust half of the vector-0x80 handler, called from the
@@ -452,6 +654,15 @@ pub extern "C" fn rustos_syscall_entry(number: u64, a0: u64, a1: u64, a2: u64) -
             crate::interrupts::exit_current_task(code);
             // exit_current_task only returns when no task is left to
             // run (it switches away otherwise, never returning).
+            crate::hlt_loop();
+        }
+        SyscallOutcome::Blocked => {
+            // No kernel handler returns Blocked (`msg_recv`
+            // blocks inside its handler); reaching here is a
+            // kernel bug, not a caller error. Halt loudly rather
+            // than returning a bogus value to userspace.
+            crate::serial_println!("syscall: Blocked reached the entry — impossible");
+            crate::println!("syscall: Blocked reached the entry — impossible");
             crate::hlt_loop();
         }
     }
@@ -563,6 +774,8 @@ pub fn invoke_syscall(number: u64, a0: u64, a1: u64, a2: u64) -> i64 {
 /// syscall self-test: getpid() -> 0
 /// syscall self-test: yield() -> 0
 /// syscall self-test: read(fd=0, 16) -> -11 (EAGAIN=-11 when idle)
+/// syscall self-test: ipc send to self -> 13
+/// syscall self-test: ipc try_recv -> 13 ("ipc self-test")
 /// syscall self-test: fast MSRs: SCE=1 LSTAR=0x... STAR=0x... SFMASK=0x47700
 /// syscall self-test: fast MSRs ok
 /// syscall self-test: done
@@ -609,6 +822,45 @@ pub fn self_test() {
         "syscall self-test: read(fd=0, 16) -> {} (EAGAIN=-11 when idle)",
         r
     );
+    // IPC round-trip to self (pid 0): send then try_recv, through
+    // the real dispatcher. The mailbox for pid 0 is created here
+    // (idempotent — init_tasks creates it again) because the
+    // self-test runs before init_tasks. A blocking `msg_recv`
+    // is deliberately NOT used here: with no other task running
+    // there would be nobody to send, and the self-test must not
+    // park pid 0.
+    crate::ipc::create(KERNEL_PID);
+    let ipc_msg = b"ipc self-test";
+    let sent = invoke_syscall(
+        SYS_MSG_SEND,
+        KERNEL_PID as u64,
+        ipc_msg.as_ptr() as u64,
+        ipc_msg.len() as u64,
+    );
+    crate::serial_println!("syscall self-test: ipc send to self -> {}", sent);
+    crate::println!("syscall self-test: ipc send to self -> {}", sent);
+    let mut ibuf = [0u8; 32];
+    let recvd = invoke_syscall(
+        SYS_MSG_TRY_RECV,
+        ibuf.as_mut_ptr() as u64,
+        ibuf.len() as u64,
+        0,
+    );
+    let got = if recvd > 0 {
+        core::str::from_utf8(&ibuf[..recvd as usize]).unwrap_or("<non-utf8>")
+    } else {
+        "<none>"
+    };
+    crate::serial_println!(
+        "syscall self-test: ipc try_recv -> {} (\"{}\")",
+        recvd,
+        got
+    );
+    crate::println!(
+        "syscall self-test: ipc try_recv -> {} (\"{}\")",
+        recvd,
+        got
+    );
     // Fast-path MSRs, read back and checked (see the doc comment
     // above): SCE must be set, LSTAR must be the fast stub, STAR
     // must be the value the GDT encodes, SFMASK must be the Linux
@@ -653,6 +905,7 @@ pub fn self_test() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rustos_syscall::ALL_SYSCALLS;
 
     /// Fake devices for host tests: buffers instead of hardware.
     struct TestDevices {
@@ -666,7 +919,22 @@ mod tests {
         user: bool,
         /// Milliseconds since boot, for `SYS_UPTIME`.
         uptime_ms: u64,
+        /// Real mailboxes ([`rustos_ipc::Mailboxes`]), so IPC
+        /// tests drive the real queue model through the real
+        /// dispatcher — only the scheduler is faked.
+        ipc: rustos_ipc::Mailboxes,
+        /// Staged by the test: run while this task "sleeps" in
+        /// `ipc_block_and_switch`, simulating the sender running
+        /// on another task's quantum. Taken out before the call
+        /// and put back after, so the hook can borrow `self`
+        /// again (it dispatches the sender's `msg_send` through
+        /// the same devices and the same mailboxes).
+        block_hook: Option<BlockHook>,
     }
+
+    /// A staged sender, run while the receiver "sleeps" in
+    /// `ipc_block_and_switch` (see [`TestDevices::block_hook`]).
+    type BlockHook = Box<dyn FnMut(&mut TestDevices)>;
 
     impl TestDevices {
         fn new(pid: u32) -> Self {
@@ -688,6 +956,8 @@ mod tests {
                 yielded: false,
                 user,
                 uptime_ms: 12340,
+                ipc: rustos_ipc::Mailboxes::new(),
+                block_hook: None,
             }
         }
     }
@@ -728,6 +998,25 @@ mod tests {
         fn yield_now(&mut self) {
             self.yielded = true;
         }
+
+        fn ipc_send(&mut self, dst_pid: u32, msg: &[u8]) -> Result<usize, i64> {
+            crate::ipc::send_to(&mut self.ipc, dst_pid, msg)
+        }
+
+        fn ipc_try_recv(&mut self, buf: &mut [u8]) -> Result<usize, i64> {
+            crate::ipc::try_recv_from(&mut self.ipc, self.pid, buf)
+        }
+
+        fn ipc_block_and_switch(&mut self) {
+            // No real scheduler on the host: run the staged
+            // sender (if any) inline, then return — the handler
+            // loop re-checks the mailbox, exactly as it would
+            // after a real wake.
+            if let Some(mut hook) = self.block_hook.take() {
+                hook(self);
+                self.block_hook = Some(hook);
+            }
+        }
     }
 
     #[test]
@@ -746,6 +1035,10 @@ mod tests {
         assert_eq!(SYS_WAIT, 61);
         // RustOS-private: uptime is the first slot in the 1000 range.
         assert_eq!(SYS_UPTIME, 1000);
+        // Batch 12: IPC takes the next three private slots.
+        assert_eq!(SYS_MSG_SEND, 1001);
+        assert_eq!(SYS_MSG_RECV, 1002);
+        assert_eq!(SYS_MSG_TRY_RECV, 1003);
         assert_eq!(FD_STDIN, 0);
         assert_eq!(FD_STDOUT, 1);
         assert_eq!(FD_STDERR, 2);
@@ -754,11 +1047,198 @@ mod tests {
         assert_eq!(SYS_WRITE, rustos_process::syscall::SYS_WRITE);
         assert_eq!(SYS_EXIT, rustos_process::syscall::SYS_EXIT);
         // Errnos are the negative values the kernel returns.
+        assert_eq!(ERR_SRCH, -3);
         assert_eq!(ERR_BADF, -9);
         assert_eq!(ERR_AGAIN, -11);
         assert_eq!(ERR_INVAL, -22);
         assert_eq!(ERR_NOSYS, -38);
         assert_eq!(ERR_FAULT, -14);
+    }
+
+    #[test]
+    fn dispatch_table_matches_the_abi_and_is_sorted() {
+        // The table is the ABI, in kernel form: same numbers,
+        // same names, same order as rustos-syscall's
+        // ALL_SYSCALLS — a row added to one and not the other is
+        // a drift that breaks every program using the new call.
+        assert_eq!(DISPATCH_TABLE.len(), ALL_SYSCALLS.len());
+        for (i, (n, name)) in ALL_SYSCALLS.iter().enumerate() {
+            assert_eq!(DISPATCH_TABLE[i].0, *n);
+            assert_eq!(DISPATCH_TABLE[i].1, *name);
+            assert_eq!(syscall_name(*n), *name);
+        }
+        // Sorted (binary search needs it) and complete: every
+        // defined number resolves to a handler, every unknown
+        // number misses.
+        let mut prev = 0u64;
+        for (i, (n, _, _)) in DISPATCH_TABLE.iter().enumerate() {
+            if i > 0 {
+                assert!(*n > prev);
+            }
+            prev = *n;
+            assert!(lookup(DISPATCH_TABLE, *n).is_some());
+        }
+        assert!(lookup(DISPATCH_TABLE, 4).is_none());
+        assert!(lookup(DISPATCH_TABLE, 999).is_none());
+        assert!(lookup(DISPATCH_TABLE, 1004).is_none());
+    }
+
+    #[test]
+    fn dispatch_msg_send_routes_and_reports_errors() {
+        let mut dev = TestDevices::new(2);
+        dev.ipc.create(2);
+        dev.ipc.create(3);
+        let msg = b"hello ipc";
+        // A send to a live mailbox returns the byte count and
+        // queues the message for the receiver.
+        assert_eq!(
+            dispatch(SYS_MSG_SEND, 3, msg.as_ptr() as u64, msg.len() as u64, &mut dev),
+            SyscallOutcome::Returned(9)
+        );
+        assert_eq!(dev.ipc.len(3), Some(1));
+        // Unknown pid: -ESRCH. Full mailbox: -EAGAIN. Empty or
+        // over-long message: -EINVAL (before the buffer is read —
+        // a null pointer with a bad length is still -EINVAL, not
+        // -EFAULT). Null buffer with a good length: -EFAULT.
+        assert_eq!(
+            dispatch(SYS_MSG_SEND, 99, msg.as_ptr() as u64, msg.len() as u64, &mut dev),
+            SyscallOutcome::Returned(ERR_SRCH)
+        );
+        assert_eq!(
+            dispatch(SYS_MSG_SEND, 3, msg.as_ptr() as u64, 0, &mut dev),
+            SyscallOutcome::Returned(ERR_INVAL)
+        );
+        assert_eq!(
+            dispatch(SYS_MSG_SEND, 3, 0, 0, &mut dev),
+            SyscallOutcome::Returned(ERR_INVAL)
+        );
+        assert_eq!(
+            dispatch(SYS_MSG_SEND, 3, msg.as_ptr() as u64, 257, &mut dev),
+            SyscallOutcome::Returned(ERR_INVAL)
+        );
+        assert_eq!(
+            dispatch(SYS_MSG_SEND, 3, 0, 4, &mut dev),
+            SyscallOutcome::Returned(ERR_FAULT)
+        );
+        // Fill the receiver's mailbox: the 9th send is -EAGAIN.
+        for _ in 0..7 {
+            assert_eq!(
+                dispatch(SYS_MSG_SEND, 3, msg.as_ptr() as u64, msg.len() as u64, &mut dev),
+                SyscallOutcome::Returned(9)
+            );
+        }
+        assert_eq!(
+            dispatch(SYS_MSG_SEND, 3, msg.as_ptr() as u64, msg.len() as u64, &mut dev),
+            SyscallOutcome::Returned(ERR_AGAIN)
+        );
+    }
+
+    #[test]
+    fn dispatch_msg_try_recv_delivers_whole_messages_or_eagain() {
+        let mut dev = TestDevices::new(3);
+        dev.ipc.create(3);
+        let mut buf = [0u8; 32];
+        // Empty mailbox: -EAGAIN, buffer untouched.
+        assert_eq!(
+            dispatch(SYS_MSG_TRY_RECV, buf.as_mut_ptr() as u64, buf.len() as u64, 0, &mut dev),
+            SyscallOutcome::Returned(ERR_AGAIN)
+        );
+        assert_eq!(buf[0], 0);
+        // A queued message is delivered whole, in order.
+        dev.ipc.send_to(3, b"hello").unwrap();
+        dev.ipc.send_to(3, b"bye").unwrap();
+        assert_eq!(
+            dispatch(SYS_MSG_TRY_RECV, buf.as_mut_ptr() as u64, buf.len() as u64, 0, &mut dev),
+            SyscallOutcome::Returned(5)
+        );
+        assert_eq!(&buf[..5], b"hello");
+        // Too-small buffer: -EINVAL, and the message stays queued
+        // for a bigger buffer (no half-delivery).
+        let mut small = [0u8; 2];
+        assert_eq!(
+            dispatch(SYS_MSG_TRY_RECV, small.as_mut_ptr() as u64, small.len() as u64, 0, &mut dev),
+            SyscallOutcome::Returned(ERR_INVAL)
+        );
+        assert_eq!(
+            dispatch(SYS_MSG_TRY_RECV, buf.as_mut_ptr() as u64, buf.len() as u64, 0, &mut dev),
+            SyscallOutcome::Returned(3)
+        );
+        assert_eq!(&buf[..3], b"bye");
+        // Drained: -EAGAIN again. Null buffer: -EFAULT.
+        assert_eq!(
+            dispatch(SYS_MSG_TRY_RECV, buf.as_mut_ptr() as u64, buf.len() as u64, 0, &mut dev),
+            SyscallOutcome::Returned(ERR_AGAIN)
+        );
+        assert_eq!(
+            dispatch(SYS_MSG_TRY_RECV, 0, 4, 0, &mut dev),
+            SyscallOutcome::Returned(ERR_FAULT)
+        );
+    }
+
+    #[test]
+    fn dispatch_ipc_exchange_sender_wakes_blocked_receiver() {
+        // The exchange proof, through the REAL dispatcher and the
+        // REAL mailbox model: the receiver (pid 2) calls the
+        // blocking `msg_recv` on an empty mailbox; its block hook
+        // runs the sender (pid 3) — a `msg_send` through the same
+        // dispatcher, into the same mailboxes — while the
+        // receiver "sleeps"; the receiver resumes and returns the
+        // message. The scheduler itself is faked (no real context
+        // switch on the host); the block/wake bookkeeping is the
+        // scheduler crate's own tested `block`/`unblock`, and the
+        // on-box boot log is the final proof.
+        let mut dev = TestDevices::new(2);
+        dev.ipc.create(2);
+        dev.ipc.create(3);
+        let msg = b"hello from pid 3";
+        let ptr = msg.as_ptr() as u64;
+        let len = msg.len() as u64;
+        dev.block_hook = Some(Box::new(move |d: &mut TestDevices| {
+            // The sender runs while the receiver sleeps: its
+            // send goes through the same dispatcher and the same
+            // mailbox table (the current pid is the receiver's
+            // here, but `msg_send` is addressed by destination
+            // pid, so that does not matter).
+            let out = dispatch(SYS_MSG_SEND, 2, ptr, len, d);
+            assert_eq!(out, SyscallOutcome::Returned(len as i64));
+        }));
+        let mut buf = [0u8; 64];
+        assert_eq!(
+            dispatch(SYS_MSG_RECV, buf.as_mut_ptr() as u64, buf.len() as u64, 0, &mut dev),
+            SyscallOutcome::Returned(16)
+        );
+        assert_eq!(&buf[..16], b"hello from pid 3");
+        // The mailbox is drained: a try_recv now is -EAGAIN.
+        assert_eq!(
+            dispatch(SYS_MSG_TRY_RECV, buf.as_mut_ptr() as u64, buf.len() as u64, 0, &mut dev),
+            SyscallOutcome::Returned(ERR_AGAIN)
+        );
+    }
+
+    #[test]
+    fn dispatch_msg_recv_too_small_buffer_never_blocks() {
+        // A queued message bigger than the buffer is -EINVAL at
+        // once — the handler must not park the task on a buffer
+        // that can never hold the message. The hook would panic
+        // if the handler blocked (it is never installed here, so
+        // a block would be a silent no-op instead — the
+        // assertion below is the real check: the call returns
+        // -EINVAL, not a message, and the message stays queued).
+        let mut dev = TestDevices::new(3);
+        dev.ipc.create(3);
+        dev.ipc.send_to(3, b"hello").unwrap();
+        let mut small = [0u8; 3];
+        assert_eq!(
+            dispatch(SYS_MSG_RECV, small.as_mut_ptr() as u64, small.len() as u64, 0, &mut dev),
+            SyscallOutcome::Returned(ERR_INVAL)
+        );
+        assert_eq!(dev.ipc.len(3), Some(1));
+        let mut buf = [0u8; 32];
+        assert_eq!(
+            dispatch(SYS_MSG_RECV, buf.as_mut_ptr() as u64, buf.len() as u64, 0, &mut dev),
+            SyscallOutcome::Returned(5)
+        );
+        assert_eq!(&buf[..5], b"hello");
     }
 
     #[test]

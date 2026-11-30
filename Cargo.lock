@@ -77,6 +77,10 @@ name = "rustos-interrupts"
 version = "0.1.0"
 
 [[package]]
+name = "rustos-ipc"
+version = "0.1.0"
+
+[[package]]
 name = "rustos-kernel"
 version = "0.1.0"
 dependencies = [
@@ -85,9 +89,11 @@ dependencies = [
  "linked_list_allocator",
  "rustos-fb",
  "rustos-interrupts",
+ "rustos-ipc",
  "rustos-libc",
  "rustos-process",
  "rustos-scheduler",
+ "rustos-syscall",
  "rustos-tty",
  "spin 0.10.1",
  "uart_16550",
@@ -97,13 +103,24 @@ dependencies = [
 [[package]]
 name = "rustos-libc"
 version = "0.1.0"
+dependencies = [
+ "rustos-ipc",
+ "rustos-syscall",
+]
 
 [[package]]
 name = "rustos-process"
 version = "0.1.0"
+dependencies = [
+ "rustos-syscall",
+]
 
 [[package]]
 name = "rustos-scheduler"
+version = "0.1.0"
+
+[[package]]
+name = "rustos-syscall"
 version = "0.1.0"
 
 [[package]]

@@ -115,7 +115,8 @@ use rustos_interrupts::{
 };
 use rustos_interrupts::{pit};
 use rustos_scheduler::{
-    enter, prepare_ring3_stack, switch, Context, Ring3Frame, Scheduler, Task, TaskId, TickOutcome,
+    enter, prepare_ring3_stack, switch, Context, Ring3Frame, Scheduler, Task, TaskId, TaskState,
+    TickOutcome,
 };
 use spin::Mutex;
 use x86_64::structures::gdt::SegmentSelector;
@@ -485,6 +486,81 @@ pub fn scheduler_yield() {
     }
 }
 
+/// Block the current task on IPC (syscall `SYS_MSG_RECV` with an
+/// empty mailbox) and switch to the next Ready task now, from
+/// syscall context. The receiver's `msg_recv` handler loops after
+/// this returns, re-checking the mailbox — the sender enqueues
+/// before waking, so the message is there on resume.
+///
+/// Mirrors [`scheduler_yield`] with one difference: the outgoing
+/// task is flipped to `Blocked` (reason [`crate::ipc::BLOCKED_ON_IPC`])
+/// instead of back to `Ready`. The order matters and is the same
+/// as yield's: `context_switch` FIRST (while the current task is
+/// still set — it hands out the `from` pointer only for a task
+/// that is still current), `switch_to` second, then the block.
+/// Blocking first would clear `current`, and `context_switch`
+/// would hand back a null `from` (nothing to save), so the switch
+/// would never happen and the handler would spin.
+///
+/// Like yield, the `SCHEDULER` lock is dropped before the register
+/// switch, and the call runs with interrupts off (interrupt gate),
+/// so the timer IRQ cannot interleave. When nothing else is Ready
+/// the task is left running (no block, no switch): the caller is
+/// the only task, which means it is pid 0 before `init_tasks` or
+/// the idle task itself — neither ever calls `msg_recv` — and
+/// blocking it would deadlock the machine (nothing would ever run
+/// to send it a message). The handler re-checks and calls again;
+/// in practice this path is unreachable, because idle is always
+/// Ready when it is not current.
+pub fn scheduler_block_ipc() {
+    let pair = {
+        let mut scheduler = SCHEDULER.lock();
+        let Some(current) = scheduler.current_id() else {
+            return;
+        };
+        let Some(next) = scheduler.pick_next() else {
+            return;
+        };
+        let Some(pair) = (unsafe { scheduler.context_switch(next) }) else {
+            return;
+        };
+        if pair.0.is_null() {
+            return;
+        }
+        scheduler.switch_to(next);
+        // TSS.rsp[0] follows the task (see switch_to_task).
+        set_kernel_stack_for(&scheduler, next);
+        // Flip the outgoing task to Blocked AFTER the pointers are
+        // taken and the switch bookkeeping is done (see the doc
+        // comment above).
+        scheduler.block(current, crate::ipc::BLOCKED_ON_IPC);
+        pair
+    };
+    let (from, to) = pair;
+    unsafe {
+        switch(from, to);
+    }
+}
+
+/// Wake a task blocked on IPC (`blocked_on` ==
+/// [`crate::ipc::BLOCKED_ON_IPC`]): `Blocked` -> `Ready`. Called
+/// after a successful `msg_send` to that pid
+/// ([`crate::ipc::send`]). Only wakes IPC-blocked tasks — a task
+/// blocked on I/O or a timer is left alone (its event has not
+/// happened), and a Ready or Running task is untouched. Returns
+/// true when a task was woken.
+pub fn ipc_wake(pid: u32) -> bool {
+    let id = TaskId(pid as u64);
+    let mut scheduler = SCHEDULER.lock();
+    let Some(t) = scheduler.task(id) else {
+        return false;
+    };
+    if t.state != TaskState::Blocked || t.blocked_on != Some(crate::ipc::BLOCKED_ON_IPC) {
+        return false;
+    }
+    scheduler.unblock(id)
+}
+
 /// Terminate the current task with `code` and switch to the next
 /// Ready task. Never returns to the caller: the exiting task is
 /// `Terminated` and its stack is abandoned — the switch uses
@@ -507,6 +583,11 @@ pub fn exit_current_task(code: i32) {
         if !scheduler.exit(current, code) {
             return;
         }
+        // The task's mailbox dies with it (Batch 12): any messages
+        // still queued are dropped, and later sends to this pid
+        // report -ESRCH. The fault-kill path funnels through here
+        // too, so a faulted task's mailbox dies the same way.
+        crate::ipc::drop(current.0 as u32);
         let Some(next) = scheduler.pick_next() else {
             return;
         };
@@ -656,6 +737,14 @@ pub fn init_tasks() {
             .collect::<alloc::vec::Vec<_>>()
     };
 
+    // Mailboxes for the two kernel tasks (Batch 12): a mailbox
+    // exists exactly while its task exists. Created after the
+    // scheduler lock is dropped — the mailbox lock is separate,
+    // and taking it with SCHEDULER held would nest the locks
+    // for no reason.
+    crate::ipc::create(0);
+    crate::ipc::create(1);
+
     // Prints happen with interrupts still off (see the doc comment):
     // the first switch must not preempt idle before the task list
     // has landed in the log.
@@ -732,6 +821,12 @@ pub fn add_user_task(
         let top = stack.as_ptr() as u64 + stack.len() as u64;
         scheduler.add_user_task(name, priority, rsp, top, stack.len(), entry_rip)
     };
+
+    // The new task's mailbox (Batch 12): created after the
+    // scheduler lock is dropped, for the same reason as in
+    // `init_tasks` — the mailbox lock is separate and must not
+    // nest under SCHEDULER.
+    crate::ipc::create(id.0 as u32);
 
     serial_println!(
         "task: pid {} name={} state=Ready (user) entry={:#x} user_rsp={:#x}",
