@@ -5,9 +5,14 @@
 //! Since Batch 6 the kernel has served syscalls through `int 0x80`
 //! (vector 0x80, DPL 3 interrupt gate). That works, but every trap
 //! goes through the IDT, pushes an interrupt frame, and `iretq`s
-//! back. The x86_64 `syscall`/`sysret` pair is the fast path Linux
+//! back. The x86_64 `syscall`/`sysretq` pair is the fast path Linux
 //! uses: `syscall` jumps straight to an address in a register
-//! (`LSTAR`), `sysret` jumps straight back — no IDT, no frame. This
+//! (`LSTAR`), `sysretq` jumps straight back — no IDT, no frame.
+//! The return MUST be the 64-bit form (`sysretq`, `48 0f 07`):
+//! bare `sysret` assembles to the 32-bit form (`sysretl`,
+//! `0f 07`), which returns to compatibility mode and corrupts
+//! the user task's stack discipline (see the stub comment at the
+//! `sysretq` — the 2026-11-30 Batch 12 boot fault). This
 //! module wires it up, and `rustos-libc`'s [`RealBackend`] (the
 //! default backend since this batch) issues it.
 //!
@@ -40,8 +45,27 @@
 //!   loads the running task's kernel stack top from it.
 //!   `KernelGsBase` is programmed once at [`init`]; the live GS
 //!   base is 0 while a user task runs (userspace never sets GS),
-//!   so the swap always lands on the struct. The second `swapgs`
-//!   (before `sysret`) restores the user GS base (0).
+//!   so the swap always lands on the struct. The stub swaps BACK
+//!   to the user GS base (0) BEFORE calling the dispatcher —
+//!   not, as it did through Batch 12, just before `sysret`: the
+//!   dispatcher can switch tasks (`yield`, `msg_recv` blocking,
+//!   `exit`), and a task switched away mid-syscall must leave the
+//!   user GS state behind (GS base 0, `KernelGsBase` the struct).
+//!   Through Batch 12 the stub held the kernel GS base across the
+//!   dispatcher call, so a task suspended in `yield` left
+//!   (GS base = struct, `KernelGsBase` = 0) behind — and the next
+//!   task's entry `swapgs` then inverted the pair (GS base 0,
+//!   `KernelGsBase` = struct), so its first GS-relative store
+//!   wrote to linear address 0x8 and faulted. That is exactly the
+//!   2026-11-30 second Batch 12 boot fault: hello's `yield` left
+//!   the kernel GS base behind, and sh's first `write` died with
+//!   `#PF` (write, address 0x8) at the stub's second instruction.
+//!   With the swap back before the call, no task can ever be
+//!   suspended with the kernel GS base live — the only kernel-GS
+//!   windows are the stub's straight-line prologue (which runs
+//!   with interrupts off and contains no switch) — so the pair is
+//!   always (GS base 0, `KernelGsBase` struct) whenever any task
+//!   runs, sleeps, or exits.
 //!
 //! ## The stub's contract
 //!
@@ -316,18 +340,40 @@ pub extern "C" fn rustos_syscall_entry_fast(number: u64, a0: u64, a1: u64, a2: u
 // The `syscall`-instruction entry stub: `swapgs` onto the per-CPU
 // struct, switch to the running task's kernel stack, save the
 // registers the dispatcher may clobber and the user expects back,
-// call [`rustos_syscall_entry_fast`] with the trap's arguments,
-// restore, `sysret` back to ring 3.
+// swap GS BACK to the user base, call
+// [`rustos_syscall_entry_fast`] with the trap's arguments, restore,
+// `sysret` back to ring 3.
+//
+// The swap back before the call is load-bearing, not tidy-up (see
+// the module docs): the dispatcher can switch tasks (`yield`,
+// `msg_recv` blocking) or abandon the stub entirely (`exit` via
+// `enter`), and a task switched away or exited mid-syscall must
+// leave the user GS state (GS base 0, `KernelGsBase` the struct)
+// behind. Through Batch 12 the stub held the kernel GS base
+// across the call and only swapped back before `sysret` — so a
+// task suspended in `yield` left (GS base = struct,
+// `KernelGsBase` = 0) behind, the next task's entry `swapgs`
+// inverted the pair, and its first GS-relative store faulted at
+// address 0x8. That is the 2026-11-30 second Batch 12 boot fault.
+// The epilogue needs no GS access at all (plain pops and a plain
+// `mov rsp, [rsp]`), so no swap back is needed after the call:
+// on return GS is already the user base (0) and `KernelGsBase`
+// already the struct, and `sysretq` returns to ring 3 in that
+// state — including on the exit path, which never returns here.
 //
 // Saved-register offsets from `rbp` (which points at the saved
 // `r11` after the pushes): r11 0, rcx 8, r10 16, r9 24, r8 32,
 // rdx 40, rsi 48, rdi 56, user_rsp 64.
 //
 // The stub runs with interrupts off (`SFMASK` masks IF on entry),
-// so no IRQ can land between the `swapgs` and the stack switch —
-// and no task switch can interleave either, so the per-CPU
-// `user_rsp` scratch slot is live only between the two
-// instructions that use it.
+// so no IRQ can land between the `swapgs` and the stack switch.
+// A task switch CAN interleave once the dispatcher runs (that is
+// the whole point of `yield`/`msg_recv`/`exit`) — which is why
+// the GS pair is restored before the call, not after it. The
+// per-CPU `user_rsp` scratch slot is live only between the two
+// prologue instructions that use it (`mov gs:[8], rsp` and the
+// `push gs:[8]`), both before the swap back, so no switch can
+// ever see it half-written.
 //
 // The stack is forced 16-byte aligned before the `call` (`and
 // rsp, -16`): the stub cannot know the caller's alignment, and
@@ -376,6 +422,18 @@ core::arch::global_asm!(
     "mov rsi, [rbp + 56]",
     "mov rdx, [rbp + 48]",
     "mov rcx, [rbp + 40]",
+    // GS back to the user base (0) BEFORE the dispatcher call:
+    // the dispatcher can switch tasks (yield / msg_recv blocking)
+    // or abandon the stub entirely (exit via `enter`), and a task
+    // switched away or exited mid-syscall must leave the user GS
+    // state behind — otherwise the next task's entry `swapgs`
+    // inverts the pair and its first GS-relative store faults at
+    // address 0x8 (the 2026-11-30 second Batch 12 boot fault: sh's
+    // first `write` died at the stub's `mov gs:[8], rsp` while
+    // hello was suspended in `yield` holding the kernel GS base).
+    // No swap back is needed after the call: the epilogue touches
+    // no GS-relative slot, and GS is already the user base here.
+    "swapgs",
     "and rsp, -16",
     "call rustos_syscall_entry_fast",
     // Return value back into the saved rax slot is NOT needed:
@@ -391,11 +449,26 @@ core::arch::global_asm!(
     "pop rsi",
     "pop rdi",
     // rsp now points at the saved user-rsp slot on the kernel
-    // stack: restore the user rsp, swap GS back, return to ring 3
-    // (RIP from rcx, RFLAGS from r11 — both restored above).
+    // stack: restore the user rsp and return to ring 3 (RIP from
+    // rcx, RFLAGS from r11 — both restored above). No `swapgs`
+    // here: GS was already swapped back to the user base (0)
+    // before the dispatcher call, so a task switched away or
+    // exited mid-syscall leaves the correct user GS state behind
+    // (see the pre-call `swapgs` above) — and `sysretq` returns
+    // to ring 3 with GS base 0, `KernelGsBase` the struct.
+    //
+    // `sysretq`, NOT bare `sysret`: the 32-bit form (`sysretl`,
+    // encoding `0f 07`) returns to compatibility mode (CS.L=0,
+    // CS.D=1), and the user task's `ret` then pops 4 bytes of an
+    // 8-byte return address — the next `ret` pops the leftover
+    // zero half as its return address and jumps to RIP 0. That
+    // is exactly the 2026-11-30 Batch 12 boot fault: hello died
+    // with `#PF` (user task pid 2, rip 0x0, error 0x14) right
+    // after its first fast trap. The 64-bit form (`48 0f 07`)
+    // returns to 64-bit mode (CS.L=1), where `ret` pops the full
+    // 8 bytes. Pinned by `stub_returns_with_sysretq` below.
     "mov rsp, [rsp]",
-    "swapgs",
-    "sysret",
+    "sysretq",
 );
 
 extern "C" {
@@ -481,6 +554,117 @@ mod tests {
         assert_eq!(syscall_gs_addr().as_u64(), &raw const SYSCALL_GS as u64);
         set_kernel_stack_top(VirtAddr::new(0));
         assert_eq!(kernel_stack_top(), VirtAddr::new(0));
+    }
+
+    #[test]
+    fn stub_returns_with_sysretq() {
+        // Regression test for the 2026-11-30 Batch 12 boot fault:
+        // the stub ended with bare `sysret` (`0f 07`, the 32-bit
+        // `sysretl`), which returns to compatibility mode — the
+        // user task's `ret` then pops 4 bytes of an 8-byte return
+        // address, the next `ret` pops the leftover zero half as
+        // its return address, and hello died with `#PF` (user
+        // task pid 2, rip 0x0, error 0x14) right after its first
+        // fast trap. The stub must end with `sysretq`
+        // (`48 0f 07`), the 64-bit form, which returns to 64-bit
+        // mode where `ret` pops the full 8 bytes.
+        //
+        // The stub is `global_asm!` in this crate, so it is
+        // assembled into the host test binary too; read its bytes
+        // through its address. Scan until the first `int3`
+        // (`0xcc`) padding byte — the stub's code contains no
+        // `0xcc` — or 128 bytes, whichever comes first. There is
+        // exactly one `0f 07` in the stub (the return); it must
+        // be preceded by the REX.W prefix `0x48`.
+        let addr = syscall_entry_fast_addr().as_u64() as *const u8;
+        let mut found: Option<usize> = None;
+        let mut count = 0usize;
+        for i in 0..128 {
+            let b = unsafe { *addr.add(i) };
+            if b == 0xcc {
+                break;
+            }
+            if b == 0x0f && i + 1 < 128 {
+                let next = unsafe { *addr.add(i + 1) };
+                if next == 0x07 {
+                    count += 1;
+                    found = Some(i);
+                }
+            }
+        }
+        assert_eq!(
+            count, 1,
+            "stub must contain exactly one `0f 07` (the sysret)"
+        );
+        let i = found.expect("stub must contain a `0f 07` (the sysret)");
+        assert!(i > 0, "sysret must not be the stub's first byte");
+        let prefix = unsafe { *addr.add(i - 1) };
+        assert_eq!(
+            prefix, 0x48,
+            "sysret must carry the REX.W prefix (sysretq, `48 0f 07`); bare `0f 07` is sysretl, which returns to compatibility mode"
+        );
+    }
+
+    #[test]
+    fn stub_restores_user_gs_before_the_dispatcher_call() {
+        // Regression test for the 2026-11-30 second Batch 12 boot
+        // fault: the stub held the kernel GS base across the
+        // dispatcher call and only swapped back before `sysretq`
+        // — so a task suspended in `yield` (hello, mid-syscall)
+        // left (GS base = struct, `KernelGsBase` = 0) behind, the
+        // next task's entry `swapgs` inverted the pair, and sh's
+        // first `write` died with `#PF` (write, address 0x8) at
+        // the stub's `mov gs:[8], rsp`. The stub must therefore
+        // contain exactly two `swapgs` (`0f 01 f8`): the entry one
+        // and the one BEFORE the dispatcher call — and none after
+        // it, so a stub abandoned by `exit` (or suspended by
+        // `yield` / `msg_recv` blocking) leaves the user GS state
+        // (GS base 0, `KernelGsBase` the struct) behind.
+        //
+        // Same byte-scanning technique as
+        // `stub_returns_with_sysretq`: the stub is assembled into
+        // the host test binary too; scan until the first `int3`
+        // (`0xcc`) padding byte or 128 bytes. The `call` is found
+        // by its rel32 target (`rustos_syscall_entry_fast`).
+        let addr = syscall_entry_fast_addr().as_u64() as *const u8;
+        let target = rustos_syscall_entry_fast as *const () as u64;
+        let mut call_at: Option<usize> = None;
+        let mut swaps: Vec<usize> = Vec::new();
+        for i in 0..128 {
+            let b = unsafe { *addr.add(i) };
+            if b == 0xcc {
+                break;
+            }
+            if b == 0x0f && i + 2 < 128 {
+                let b1 = unsafe { *addr.add(i + 1) };
+                let b2 = unsafe { *addr.add(i + 2) };
+                if b1 == 0x01 && b2 == 0xf8 {
+                    swaps.push(i);
+                }
+            }
+            if b == 0xe8 && i + 4 < 128 {
+                let rel =
+                    unsafe { core::ptr::read_unaligned(addr.add(i + 1) as *const i32) } as i64;
+                let dest = addr as u64 as i64 + i as i64 + 5 + rel;
+                if dest as u64 == target {
+                    call_at = Some(i);
+                }
+            }
+        }
+        let call_at =
+            call_at.expect("stub must call rustos_syscall_entry_fast");
+        assert_eq!(
+            swaps.len(),
+            2,
+            "stub must contain exactly two `swapgs` (entry + pre-call); found at {:?}",
+            swaps
+        );
+        for s in &swaps {
+            assert!(
+                *s < call_at,
+                "swapgs at stub+{s} must precede the dispatcher call at stub+{call_at}: a swapgs after the call is skipped when the dispatcher switches away or exits"
+            );
+        }
     }
 
     #[test]

@@ -170,6 +170,23 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
     // running without it. Hello exits after ~40 s; the shell keeps
     // going until `exit` — neither disturbs the other (separate
     // tasks, separate slots, separate heaps).
+    //
+    // BOTH loads happen with interrupts off, for the same reason
+    // as in `init_tasks`: `add_user_task` makes each task Ready
+    // the moment it is created, and a timer tick between the two
+    // loads would preempt idle to run hello while sh is still
+    // being loaded — hello's `msg_send` to pid 3 then fails
+    // `-ESRCH` because sh (and its mailbox) does not exist yet.
+    // That is exactly the 2026-11-30 second Batch 12 boot: hello
+    // ran and sent before sh was created, so the hello→sh IPC
+    // exchange could never succeed as sequenced. Holding
+    // interrupts off across both loads means no task runs until
+    // every program exists with its mailbox; the first switch
+    // happens after `idle_loop()` starts, with both tasks Ready.
+    // (The PIC latches the delayed IRQ0, so no tick is lost — the
+    // first tick fires the moment interrupts come back.)
+    let were_enabled = x86_64::instructions::interrupts::are_enabled();
+    x86_64::instructions::interrupts::disable();
     load_userspace_program(
         &mut mapper,
         &mut frame_allocator,
@@ -184,6 +201,9 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
         rustos_kernel::userspace::SH_ELF,
         &rustos_kernel::userspace::SH_LAYOUT,
     );
+    if were_enabled {
+        x86_64::instructions::interrupts::enable();
+    }
 
     idle_loop();
 }

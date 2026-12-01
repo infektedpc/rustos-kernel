@@ -808,7 +808,7 @@ pub fn add_user_task(
     let were_enabled = x86_64::instructions::interrupts::are_enabled();
     x86_64::instructions::interrupts::disable();
 
-    let id = {
+    let (id, stack_bottom, stack_top) = {
         let mut scheduler = SCHEDULER.lock();
         let stack = Box::leak(Box::new([0u8; tasks::USER_KERNEL_STACK_SIZE]));
         let frame = Ring3Frame::new(
@@ -818,8 +818,10 @@ pub fn add_user_task(
             gdt::USER_DATA_INDEX,
         );
         let rsp = prepare_ring3_stack(stack, frame).expect("user kernel stack too small");
-        let top = stack.as_ptr() as u64 + stack.len() as u64;
-        scheduler.add_user_task(name, priority, rsp, top, stack.len(), entry_rip)
+        let stack_bottom = stack.as_ptr() as u64;
+        let stack_top = stack_bottom + stack.len() as u64;
+        let id = scheduler.add_user_task(name, priority, rsp, stack_top, stack.len(), entry_rip);
+        (id, stack_bottom, stack_top)
     };
 
     // The new task's mailbox (Batch 12): created after the
@@ -828,13 +830,17 @@ pub fn add_user_task(
     // nest under SCHEDULER.
     crate::ipc::create(id.0 as u32);
 
+    // The kernel stack range is printed so a fault RSP on the
+    // next boot can be attributed to a task at a glance (the
+    // 2026-11-30 boot's #GP RSP fell outside every known stack
+    // range, which cost a round of heap archaeology).
     serial_println!(
-        "task: pid {} name={} state=Ready (user) entry={:#x} user_rsp={:#x}",
-        id.0, name, entry_rip, user_rsp
+        "task: pid {} name={} state=Ready (user) entry={:#x} user_rsp={:#x} kstack {:#x}-{:#x}",
+        id.0, name, entry_rip, user_rsp, stack_bottom, stack_top
     );
     println!(
-        "task: pid {} name={} state=Ready (user) entry={:#x} user_rsp={:#x}",
-        id.0, name, entry_rip, user_rsp
+        "task: pid {} name={} state=Ready (user) entry={:#x} user_rsp={:#x} kstack {:#x}-{:#x}",
+        id.0, name, entry_rip, user_rsp, stack_bottom, stack_top
     );
 
     if were_enabled {
