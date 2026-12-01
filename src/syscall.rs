@@ -89,13 +89,23 @@
 //!   context switch, not just a tick). With no tasks the tick just
 //!   counts and returns `Continue`, as before; with nothing else
 //!   Ready the caller keeps the CPU with a fresh quantum.
+//! * `spawn` (57, Batch 13): starts a program by name — `hello`
+//!   or `sh`, resolved against the embedded-program table (see
+//!   [`crate::userspace::spawn_program`]) — and returns the new
+//!   task's pid. The name is a NUL-terminated user string, read
+//!   byte-at-a-time against the mapped user regions (see
+//!   [`read_user_cstr`]); `argv` is ignored in v1. Unknown name
+//!   is `-ESRCH`; a spawn before the kernel installed its spawn
+//!   context is `-ENOSYS`.
 //!
-//! The other defined numbers — `open` (2), `close` (3), `spawn` (57),
-//! `wait` (61) — return `-ENOSYS`. That is deliberate: there is no
-//! filesystem mounted for `open`, no open files for `close`, and no
-//! user processes for `spawn`/`wait`. Faking success for any of them
-//! would be a stub; `-ENOSYS` says plainly "not implemented yet".
-//! Unknown numbers also return `-ENOSYS`, never a fault.
+//! The other defined numbers — `open` (2), `close` (3), `wait`
+//! (61) — return `-ENOSYS`. That is deliberate: there is no
+//! filesystem mounted for `open`, no open files for `close`, and
+//! no process reaping for `wait` (init supervises through the
+//! Batch 12 mailbox instead — see [`crate::interrupts::notify_init_of_exit`]).
+//! Faking success for any of them would be a stub; `-ENOSYS`
+//! says plainly "not implemented yet". Unknown numbers also
+//! return `-ENOSYS`, never a fault.
 //!
 //! ## IPC (Batch 12)
 //!
@@ -155,8 +165,8 @@ pub const SYSCALL_VECTOR: u8 = 0x80;
 /// `rustos-syscall` (the single source of truth, Batch 12) so
 /// they can never drift from `rustos-libc`.
 pub use rustos_syscall::{
-    syscall_name, ERR_AGAIN, ERR_BADF, ERR_FAULT, ERR_INVAL, ERR_NOSYS, ERR_SRCH, FD_STDERR,
-    FD_STDIN, FD_STDOUT, SYS_CLOSE, SYS_EXIT, SYS_GETPID, SYS_MSG_RECV, SYS_MSG_SEND,
+    syscall_name, ERR_AGAIN, ERR_BADF, ERR_FAULT, ERR_INVAL, ERR_NOMEM, ERR_NOSYS, ERR_SRCH,
+    FD_STDERR, FD_STDIN, FD_STDOUT, SYS_CLOSE, SYS_EXIT, SYS_GETPID, SYS_MSG_RECV, SYS_MSG_SEND,
     SYS_MSG_TRY_RECV, SYS_OPEN, SYS_READ, SYS_SPAWN, SYS_UPTIME, SYS_WAIT, SYS_WRITE, SYS_YIELD,
 };
 /// What a syscall did, re-exported from `rustos-syscall`:
@@ -220,6 +230,12 @@ pub trait SyscallDevices {
     /// queued, or the handler must check again). With no tasks,
     /// or nothing else Ready, just returns.
     fn ipc_block_and_switch(&mut self);
+    /// Spawn a program by name (`hello` or `sh`, Batch 13):
+    /// `Ok(pid)` is the new task's pid; `Err(-ESRCH)` unknown
+    /// name, `Err(-ENOSYS)` spawn context not installed,
+    /// `Err(-EINVAL)` bad ELF, `Err(-ENOMEM)` map/frame failure.
+    /// `argv` is ignored in v1 — programs receive no arguments.
+    fn spawn(&mut self, name: &str) -> Result<u32, i64>;
 }
 
 /// Fill `buf` from the two stdin sources, in order: serial bytes
@@ -364,7 +380,7 @@ pub static DISPATCH_TABLE: &[(u64, &str, DispatchHandler)] = &[
     (SYS_CLOSE, "close", handle_unimplemented),
     (SYS_YIELD, "yield", handle_yield),
     (SYS_GETPID, "getpid", handle_getpid),
-    (SYS_SPAWN, "spawn", handle_unimplemented),
+    (SYS_SPAWN, "spawn", handle_spawn),
     (SYS_EXIT, "exit", handle_exit),
     (SYS_WAIT, "wait", handle_unimplemented),
     (SYS_UPTIME, "uptime", handle_uptime),
@@ -441,8 +457,9 @@ fn handle_exit(a0: u64, _a1: u64, _a2: u64, _devices: &mut dyn SyscallDevices) -
 }
 
 /// A defined syscall the kernel does not implement yet: `open`
-/// (no filesystem mounted), `close` (no open files), `spawn` and
-/// `wait` (no user processes yet). `-ENOSYS`, never fake success.
+/// (no filesystem mounted), `close` (no open files), `wait` (no
+/// process reaping — init supervises through the mailbox).
+/// `-ENOSYS`, never fake success.
 fn handle_unimplemented(
     _a0: u64,
     _a1: u64,
@@ -531,6 +548,53 @@ fn handle_msg_recv(
             Err(e) if e == ERR_AGAIN => devices.ipc_block_and_switch(),
             Err(e) => return Returned(e),
         }
+    }
+}
+
+/// Read a NUL-terminated string from the caller at `ptr`, at most
+/// `max` bytes (including the NUL). The string is validated
+/// byte-at-a-time against the mapped user regions (see
+/// [`checked_buf`]): a bad address is `-EFAULT`, no NUL within
+/// `max` bytes is `-EINVAL`. For a kernel caller the pointer is
+/// trusted (the kernel's own buffers are not user regions).
+/// Pure in the validation sense — the read itself dereferences
+/// the pointer, so only call it with a pointer the caller has
+/// already proven (or that `is_user_caller` says is trusted).
+///
+/// `spawn` is the only caller (Batch 13): the program name is a
+/// user pointer, and reading it as a slice would need its length
+/// up front — which is exactly what this function discovers.
+fn read_user_cstr(ptr: u64, max: usize, user: bool) -> Result<alloc::string::String, i64> {
+    let mut s = alloc::string::String::new();
+    for i in 0..max {
+        let byte_ptr = ptr.checked_add(i as u64).ok_or(ERR_FAULT)?;
+        let b = checked_buf(byte_ptr, 1, user)?[0];
+        if b == 0 {
+            return Ok(s);
+        }
+        s.push(b as char);
+    }
+    Err(ERR_INVAL)
+}
+
+/// `spawn` (57, Batch 13): `a0` is the program-name pointer
+/// (NUL-terminated user string), `a1`/`a2` are the ignored `argv`
+/// pointer/count. Returns the new task's pid, or the negative
+/// errno from the name read / the spawn (see
+/// [`SyscallDevices::spawn`]).
+fn handle_spawn(
+    a0: u64,
+    _a1: u64,
+    _a2: u64,
+    devices: &mut dyn SyscallDevices,
+) -> SyscallOutcome {
+    let name = match read_user_cstr(a0, 32, devices.is_user_caller()) {
+        Ok(n) => n,
+        Err(e) => return SyscallOutcome::Returned(e),
+    };
+    match devices.spawn(&name) {
+        Ok(pid) => SyscallOutcome::Returned(pid as i64),
+        Err(e) => SyscallOutcome::Returned(e),
     }
 }
 
@@ -627,6 +691,21 @@ impl SyscallDevices for KernelDevices {
 
     fn ipc_block_and_switch(&mut self) {
         crate::interrupts::scheduler_block_ipc();
+    }
+
+    fn spawn(&mut self, name: &str) -> Result<u32, i64> {
+        use crate::userspace::SpawnError;
+        use crate::userspace::LoadError;
+        match crate::userspace::spawn_program(name) {
+            Ok(id) => Ok(id.0 as u32),
+            Err(SpawnError::UnknownProgram) => Err(ERR_SRCH),
+            Err(SpawnError::NotReady) => Err(ERR_NOSYS),
+            Err(SpawnError::Load(LoadError::MissingElf)) => Err(ERR_SRCH),
+            Err(SpawnError::Load(LoadError::Elf(_)))
+            | Err(SpawnError::Load(LoadError::SegmentOutsideUserRange)) => Err(ERR_INVAL),
+            Err(SpawnError::Load(LoadError::MapFailed))
+            | Err(SpawnError::Load(LoadError::FrameAllocationFailed)) => Err(ERR_NOMEM),
+        }
     }
 }
 
@@ -930,6 +1009,10 @@ mod tests {
         /// again (it dispatches the sender's `msg_send` through
         /// the same devices and the same mailboxes).
         block_hook: Option<BlockHook>,
+        /// Spawned program names, in call order (Batch 13):
+        /// the fake answers the table — `hello` -> pid 4,
+        /// `sh` -> pid 3 — and `-ESRCH` for anything else.
+        spawns: Vec<String>,
     }
 
     /// A staged sender, run while the receiver "sleeps" in
@@ -958,6 +1041,7 @@ mod tests {
                 uptime_ms: 12340,
                 ipc: rustos_ipc::Mailboxes::new(),
                 block_hook: None,
+                spawns: Vec::new(),
             }
         }
     }
@@ -1015,6 +1099,15 @@ mod tests {
             if let Some(mut hook) = self.block_hook.take() {
                 hook(self);
                 self.block_hook = Some(hook);
+            }
+        }
+
+        fn spawn(&mut self, name: &str) -> Result<u32, i64> {
+            self.spawns.push(name.to_string());
+            match name {
+                "hello" => Ok(4),
+                "sh" => Ok(3),
+                _ => Err(ERR_SRCH),
             }
         }
     }
@@ -1485,12 +1578,110 @@ mod tests {
     #[test]
     fn dispatch_unimplemented_and_unknown_are_enosys_never_fake_success() {
         let mut dev = TestDevices::new(0);
-        for n in [SYS_OPEN, SYS_CLOSE, SYS_SPAWN, SYS_WAIT, 4, 999] {
+        // spawn left this list in Batch 13 — it is implemented
+        // now (see spawn_dispatch_* below).
+        for n in [SYS_OPEN, SYS_CLOSE, SYS_WAIT, 4, 999] {
             assert_eq!(
                 dispatch(n, 0, 0, 0, &mut dev),
                 SyscallOutcome::Returned(ERR_NOSYS),
                 "syscall {n} must be -ENOSYS"
             );
         }
+    }
+
+    #[test]
+    fn spawn_dispatch_returns_the_fake_pids_in_init_order() {
+        // Init spawns sh first, hello second (Batch 13): the
+        // fake answers the same table the kernel's spawn table
+        // holds — sh -> 3, hello -> 4 — so the hello->sh IPC
+        // exchange keeps working with hello's hardcoded pid 3.
+        let mut dev = TestDevices::new_user(2);
+        let sh = b"sh\0";
+        let hello = b"hello\0";
+        crate::userspace::register_user_region(
+            sh.as_ptr() as u64,
+            sh.as_ptr() as u64 + sh.len() as u64,
+        );
+        crate::userspace::register_user_region(
+            hello.as_ptr() as u64,
+            hello.as_ptr() as u64 + hello.len() as u64,
+        );
+        assert_eq!(
+            dispatch(SYS_SPAWN, sh.as_ptr() as u64, 0, 0, &mut dev),
+            SyscallOutcome::Returned(3)
+        );
+        assert_eq!(
+            dispatch(SYS_SPAWN, hello.as_ptr() as u64, 0, 0, &mut dev),
+            SyscallOutcome::Returned(4)
+        );
+        assert_eq!(dev.spawns, ["sh", "hello"]);
+    }
+
+    #[test]
+    fn spawn_dispatch_unknown_name_is_esrch() {
+        let mut dev = TestDevices::new_user(2);
+        let name = b"init\0";
+        crate::userspace::register_user_region(
+            name.as_ptr() as u64,
+            name.as_ptr() as u64 + name.len() as u64,
+        );
+        // Init is not spawnable (the kernel loads it at boot);
+        // neither is any typo'd name.
+        assert_eq!(
+            dispatch(SYS_SPAWN, name.as_ptr() as u64, 0, 0, &mut dev),
+            SyscallOutcome::Returned(ERR_SRCH)
+        );
+        assert_eq!(dev.spawns, ["init"]);
+    }
+
+    #[test]
+    fn spawn_dispatch_bad_name_pointer_is_efault() {
+        let mut dev = TestDevices::new_user(2);
+        // Unmapped address: -EFAULT, and the spawn never runs.
+        assert_eq!(
+            dispatch(SYS_SPAWN, 0x1234, 0, 0, &mut dev),
+            SyscallOutcome::Returned(ERR_FAULT)
+        );
+        assert!(dev.spawns.is_empty());
+    }
+
+    #[test]
+    fn spawn_dispatch_name_without_nul_is_einval() {
+        let mut dev = TestDevices::new_user(2);
+        // 32 bytes, no NUL: the name read runs out of its budget
+        // and the spawn never runs.
+        let name = [b'x'; 32];
+        crate::userspace::register_user_region(
+            name.as_ptr() as u64,
+            name.as_ptr() as u64 + name.len() as u64,
+        );
+        assert_eq!(
+            dispatch(SYS_SPAWN, name.as_ptr() as u64, 0, 0, &mut dev),
+            SyscallOutcome::Returned(ERR_INVAL)
+        );
+        assert!(dev.spawns.is_empty());
+    }
+
+    #[test]
+    fn read_user_cstr_reads_up_to_the_nul() {
+        let name = b"hello\0junk-after-nul";
+        assert_eq!(
+            read_user_cstr(name.as_ptr() as u64, 32, false),
+            Ok("hello".to_string())
+        );
+        // Empty name: the NUL is the first byte.
+        let empty = b"\0";
+        assert_eq!(
+            read_user_cstr(empty.as_ptr() as u64, 32, false),
+            Ok(String::new())
+        );
+        // No NUL within the budget: -EINVAL, not a runaway read.
+        let no_nul = [b'y'; 32];
+        assert_eq!(
+            read_user_cstr(no_nul.as_ptr() as u64, 32, false),
+            Err(ERR_INVAL)
+        );
+        // Null pointer: -EFAULT.
+        assert_eq!(read_user_cstr(0, 32, false), Err(ERR_FAULT));
     }
 }

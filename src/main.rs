@@ -160,47 +160,51 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
     // IRQ handler.
     interrupts::init_tasks();
 
-    // Load the userspace programs (Batch 8 hello, Batch 9 shell)
-    // and run each as a ring-3 task. The loader maps each program's
-    // ELF segments, its stack, and its heap into user-accessible
-    // pages in its own slot; add_user_task gives it a kernel stack
-    // (TSS.rsp[0]) and an iretq frame, and the timer preempts it
-    // like any other task. A missing program (not built before the
-    // kernel) is a loud warning, not a failed boot: the kernel keeps
-    // running without it. Hello exits after ~40 s; the shell keeps
-    // going until `exit` — neither disturbs the other (separate
-    // tasks, separate slots, separate heaps).
+    // Load init (Batch 13) — the first and only userspace program
+    // the kernel loads directly. Init then spawns the shell and
+    // hello through the `spawn` syscall (sh first, so the shell
+    // keeps pid 3 and hello's IPC target stays valid) and
+    // supervises them from kernel exit notifications on its
+    // mailbox. The hardcoded hello/sh loads are gone: `kernel_main`
+    // no longer knows about them at all.
     //
-    // BOTH loads happen with interrupts off, for the same reason
-    // as in `init_tasks`: `add_user_task` makes each task Ready
-    // the moment it is created, and a timer tick between the two
-    // loads would preempt idle to run hello while sh is still
-    // being loaded — hello's `msg_send` to pid 3 then fails
-    // `-ESRCH` because sh (and its mailbox) does not exist yet.
-    // That is exactly the 2026-11-30 second Batch 12 boot: hello
-    // ran and sent before sh was created, so the hello→sh IPC
-    // exchange could never succeed as sequenced. Holding
-    // interrupts off across both loads means no task runs until
-    // every program exists with its mailbox; the first switch
-    // happens after `idle_loop()` starts, with both tasks Ready.
+    // The spawn context (mapper + frame allocator) moves into
+    // statics right after init loads: `spawn` has no other way to
+    // reach them, and the install must happen before any task runs
+    // (init's first act is to spawn). The load happens with
+    // interrupts off, for the same reason as the old two-program
+    // load: `add_user_task` makes init Ready the moment it is
+    // created, and a timer tick before `set_init_pid` ran would
+    // preempt idle to run init while the kernel had not yet
+    // registered it — init's first spawn would still work, but a
+    // fault in that window would go unreported (no init pid to
+    // notify). Holding interrupts off across load + registration
+    // + install means no task runs until init exists, is
+    // registered, and the spawn context is ready; the first switch
+    // happens after `idle_loop()` starts, with init Ready.
     // (The PIC latches the delayed IRQ0, so no tick is lost — the
     // first tick fires the moment interrupts come back.)
     let were_enabled = x86_64::instructions::interrupts::are_enabled();
     x86_64::instructions::interrupts::disable();
-    load_userspace_program(
+    let init_pid = load_userspace_program(
         &mut mapper,
         &mut frame_allocator,
-        "hello",
-        rustos_kernel::userspace::HELLO_ELF,
-        &rustos_kernel::userspace::HELLO_LAYOUT,
+        "init",
+        rustos_kernel::userspace::INIT_ELF,
+        &rustos_kernel::userspace::INIT_LAYOUT,
     );
-    load_userspace_program(
-        &mut mapper,
-        &mut frame_allocator,
-        "sh",
-        rustos_kernel::userspace::SH_ELF,
-        &rustos_kernel::userspace::SH_LAYOUT,
-    );
+    match init_pid {
+        Some(pid) => interrupts::set_init_pid(pid as u32),
+        None => {
+            serial_println!(
+                "userspace: WARNING — no init registered; user tasks will exit unreported"
+            );
+            println!(
+                "userspace: WARNING — no init registered; user tasks will exit unreported"
+            );
+        }
+    }
+    rustos_kernel::userspace::install_spawn_context(mapper, frame_allocator);
     if were_enabled {
         x86_64::instructions::interrupts::enable();
     }
@@ -211,13 +215,14 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
 /// Load one userspace program and register it as a ring-3 task,
 /// printing the loaded/created lines (serial + VGA) or a loud
 /// warning when the program was not built before the kernel.
+/// Returns the new task's pid, or `None` when nothing loaded.
 fn load_userspace_program(
     mapper: &mut x86_64::structures::paging::OffsetPageTable<'static>,
     frame_allocator: &mut BootInfoFrameAllocator,
     name: &'static str,
     elf: &[u8],
     layout: &rustos_kernel::userspace::UserLayout,
-) {
+) -> Option<u64> {
     match rustos_kernel::userspace::load_user_program(mapper, frame_allocator, elf, layout) {
         Ok(loaded) => {
             serial_println!(
@@ -241,6 +246,7 @@ fn load_userspace_program(
             let pid = interrupts::add_user_task(name, 5, loaded.entry, loaded.user_rsp);
             serial_println!("userspace: {} task pid {} created", name, pid.0);
             println!("userspace: {} task pid {} created", name, pid.0);
+            Some(pid.0)
         }
         Err(e) => {
             serial_println!(
@@ -251,6 +257,7 @@ fn load_userspace_program(
                 "userspace: WARNING — no {} program loaded ({:?}); booting without it",
                 name, e
             );
+            None
         }
     }
 }

@@ -105,7 +105,7 @@ use crate::memory::map_mmio_page;
 use crate::tasks;
 use crate::{gdt, hlt_loop, println, serial_println, syscall};
 use crate::syscall::SYSCALL_VECTOR;
-use core::sync::atomic::{AtomicU64, AtomicU8, Ordering};
+use core::sync::atomic::{AtomicU32, AtomicU64, AtomicU8, Ordering};
 use lazy_static::lazy_static;
 use rustos_interrupts::apic::{IoApic, LocalApic, VolatileRegWindow, LAPIC_BASE, IOAPIC_BASE};
 use rustos_interrupts::idt::{KEYBOARD_VECTOR, PIC_IRQ_BASE, TIMER_VECTOR};
@@ -574,8 +574,13 @@ pub fn ipc_wake(pid: u32) -> bool {
 /// current task is already dead. The idle task never reaches here:
 /// exiting pid 0 halts in the syscall handler — the kernel itself
 /// has nowhere to switch to.
+///
+/// Batch 13: a terminating user task is reported to init (see
+/// [`notify_init_of_exit`]) after the scheduler lock is dropped
+/// and before the switch — the send takes MAILBOXES then
+/// SCHEDULER for the wake, and must not nest under SCHEDULER.
 pub fn exit_current_task(code: i32) {
-    let to = {
+    let (to, current) = {
         let mut scheduler = SCHEDULER.lock();
         let Some(current) = scheduler.current_id() else {
             return;
@@ -601,11 +606,60 @@ pub fn exit_current_task(code: i32) {
         scheduler.switch_to(next);
         // TSS.rsp[0] follows the task (see switch_to_task).
         set_kernel_stack_for(&scheduler, next);
-        to
+        (to, current)
     };
+    notify_init_of_exit(current.0 as u32, code);
     unsafe {
         enter(to);
     }
+}
+
+/// Init's pid, once the kernel has loaded it (Batch 13). 0 means
+/// "no init yet" — before `kernel_main` loads init, and in host
+/// tests that never boot. Init is pid 2 on a real boot.
+static INIT_PID: AtomicU32 = AtomicU32::new(0);
+
+/// Register init's pid (called once by `kernel_main`, right after
+/// loading init). Host tests set it to distinctive pids and reset
+/// it to 0 afterwards — it is process-wide state shared by
+/// parallel tests, so test pids must not collide with real ones.
+pub fn set_init_pid(pid: u32) {
+    INIT_PID.store(pid, Ordering::SeqCst);
+}
+
+/// The registered init pid, or 0 when no init is registered.
+pub fn init_pid() -> u32 {
+    INIT_PID.load(Ordering::SeqCst)
+}
+
+/// The exit-notification message for a task that terminated with
+/// `code`: `exit <pid> <code>` — the exact format init's
+/// `parse_exit_notification` accepts. Pure, so host tests pin the
+/// format without touching the statics.
+pub fn exit_notification_message(pid: u32, code: i32) -> alloc::string::String {
+    alloc::format!("exit {} {}", pid, code)
+}
+
+/// Tell init that a user task exited or was killed (Batch 13):
+/// send `exit <pid> <code>` to init's mailbox. There is no `wait`
+/// yet (syscall 61 stays `-ENOSYS`); this is how init learns a
+/// service died — it blocks in `msg_recv` for these. Skipped when
+/// no init is registered, and when the exiting task IS init (init
+/// has no supervisor — its own death is the kernel's problem).
+/// Send errors are ignored: init's mailbox may already be gone
+/// (it exits only by fault, which also drops its mailbox).
+///
+/// Locking: the send takes MAILBOXES, then SCHEDULER for the
+/// wake — so this must never run under the SCHEDULER lock. The
+/// only caller, [`exit_current_task`], calls it after dropping
+/// that lock and before `enter(to)`.
+pub fn notify_init_of_exit(pid: u32, code: i32) {
+    let init = INIT_PID.load(Ordering::SeqCst);
+    if init == 0 || init == pid {
+        return;
+    }
+    let msg = exit_notification_message(pid, code);
+    let _ = crate::ipc::send(init, msg.as_bytes());
 }
 
 /// Guard that disables interrupts for a critical section and
@@ -1285,6 +1339,12 @@ mod tests {
     use rustos_interrupts::{KeyboardIrq, MockPorts, TimerIrq};
     use rustos_scheduler::{Scheduler, Task, TaskId, TaskState};
 
+    /// Serializes the two notify tests below: INIT_PID and the
+    /// global MAILBOXES table are process-wide statics, so two
+    /// tests touching them at once would race — one test's reset
+    /// could drop the other's notification before it is read.
+    static NOTIFY_TEST_LOCK: Mutex<()> = Mutex::new(());
+
     fn idle_entry() {}
 
     /// Scheduler with two same-priority tasks, `a` running.
@@ -1569,5 +1629,63 @@ mod tests {
         assert!(IOAPIC.lock().is_none(), "IOAPIC populated before any APIC-mode switch");
         assert_eq!(MODE.load(Ordering::SeqCst), 0, "delivery mode is not PIC at boot");
         assert_eq!(mode(), ControllerMode::Pic);
+    }
+
+    #[test]
+    fn exit_notification_message_format_is_exactly_exit_pid_code() {
+        // The format init parses: exactly three space-separated
+        // fields, `exit` first. Negative codes included — a fault
+        // kill reports -1.
+        assert_eq!(exit_notification_message(4, 0), "exit 4 0");
+        assert_eq!(exit_notification_message(4, -1), "exit 4 -1");
+        assert_eq!(exit_notification_message(3, 2), "exit 3 2");
+    }
+
+    #[test]
+    fn notify_init_of_exit_delivers_to_inits_mailbox() {
+        // Distinctive pids (77/78): the global MAILBOXES table and
+        // INIT_PID are process-wide statics shared by parallel
+        // tests, so test pids must not collide with real ones
+        // (0-3) or with each other. The two notify tests run under
+        // one lock (INIT_PID itself is shared), use different init
+        // pids, and clean up (drop the mailbox, reset INIT_PID to
+        // 0) at the end.
+        let _lock = NOTIFY_TEST_LOCK.lock();
+        crate::ipc::create(77);
+        set_init_pid(77);
+        notify_init_of_exit(78, -1);
+        let mut buf = [0u8; 32];
+        let n = crate::ipc::try_recv(77, &mut buf).expect("notification queued");
+        assert_eq!(&buf[..n], b"exit 78 -1");
+        // A clean exit notifies with code 0, same shape.
+        notify_init_of_exit(78, 0);
+        let n = crate::ipc::try_recv(77, &mut buf).expect("second notification queued");
+        assert_eq!(&buf[..n], b"exit 78 0");
+        crate::ipc::drop(77);
+        set_init_pid(0);
+    }
+
+    #[test]
+    fn notify_init_of_exit_skips_when_no_init_or_self() {
+        // No init registered: nothing is sent anywhere (and no
+        // panic from a missing mailbox — the send is never
+        // attempted).
+        let _lock = NOTIFY_TEST_LOCK.lock();
+        set_init_pid(0);
+        notify_init_of_exit(78, -1);
+        // Init exiting itself: no self-notification (init has no
+        // supervisor, and its mailbox dies with it anyway). Uses
+        // init pid 79, not 77 — the deliver test owns 77.
+        crate::ipc::create(79);
+        set_init_pid(79);
+        notify_init_of_exit(79, -1);
+        let mut buf = [0u8; 32];
+        assert_eq!(
+            crate::ipc::try_recv(79, &mut buf),
+            Err(crate::syscall::ERR_AGAIN),
+            "init must not notify itself"
+        );
+        crate::ipc::drop(79);
+        set_init_pid(0);
     }
 }

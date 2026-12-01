@@ -12,22 +12,23 @@
 //! loader copies the program in.
 //!
 //! Fixed layout per program slot (all user-accessible) — hello in
-//! slot A, the shell in slot B (Batch 9); the two slots share one
-//! page table, so their windows never overlap (see
-//! [`UserLayout`] and [`layouts_overlap`]):
+//! slot A, the shell in slot B (Batch 9), init in slot C (Batch 13);
+//! the slots share one page table, so their windows never overlap
+//! (see [`UserLayout`] and [`layouts_overlap`]):
 //!
-//! | region | hello slot | shell slot | size | purpose |
-//! |---|---|---|---|---|
-//! | code/data (ELF segments) | `USER_CODE_BASE` (0x400000) | `SH_CODE_BASE` (0x800000) | ELF-defined | the program itself |
-//! | user stack | `USER_STACK_TOP` − 16 KiB .. `USER_STACK_TOP` (0x800000) | `SH_STACK_TOP` − 16 KiB .. `SH_STACK_TOP` (0xC00000) | 16 KiB | the program's stack |
-//! | user heap | `USER_HEAP_BASE` (0x1000000) | `SH_HEAP_BASE` (0x1100000) | 64 KiB | the program's allocator region |
+//! | region | hello slot | shell slot | init slot | size | purpose |
+//! |---|---|---|---|---|----|
+//! | code/data (ELF segments) | `USER_CODE_BASE` (0x400000) | `SH_CODE_BASE` (0x800000) | `INIT_CODE_BASE` (0xC00000) | ELF-defined | the program itself |
+//! | user stack | `USER_STACK_TOP` − 16 KiB .. `USER_STACK_TOP` (0x800000) | `SH_STACK_TOP` − 16 KiB .. `SH_STACK_TOP` (0xC00000) | `INIT_STACK_TOP` − 16 KiB .. `INIT_STACK_TOP` (0x1000000) | 16 KiB | the program's stack |
+//! | user heap | `USER_HEAP_BASE` (0x1000000) | `SH_HEAP_BASE` (0x1100000) | `INIT_HEAP_BASE` (0x1200000) | 64 KiB | the program's allocator region |
 //!
 //! ## How the programs get in
 //!
-//! The kernel binary embeds the program ELFs (`rustos-hello` and
-//! `rustos-sh`) — `build.rs` copies them into `OUT_DIR` and this
-//! module `include_bytes!`s them. [`load_user_program`] parses one
-//! ELF with the `rustos-process` ELF loader, maps each `PT_LOAD`
+//! The kernel binary embeds the program ELFs (`rustos-hello`,
+//! `rustos-sh`, and — since Batch 13 — `rustos-init`) — `build.rs`
+//! copies them into `OUT_DIR` and this module `include_bytes!`s
+//! them. [`load_user_program`] parses one ELF with the
+//! `rustos-process` ELF loader, maps each `PT_LOAD`
 //! segment at its linked `vaddr` (each program is a static
 //! `ET_EXEC` linked at its slot's code base, so the vaddrs are the
 //! load addresses), maps the user stack and heap, writes the
@@ -60,8 +61,10 @@
 //! (see `crate::syscall`).
 
 use alloc::vec::Vec;
+use crate::memory::BootInfoFrameAllocator;
 use rustos_process::elf::{parse_elf, ElfError, ProgramHeader};
 use rustos_libc::StartInfo;
+use rustos_scheduler::task::TaskId;
 use spin::Mutex;
 use x86_64::structures::paging::mapper::{FlagUpdateError, MapToError};
 use x86_64::structures::paging::{
@@ -96,6 +99,18 @@ pub const SH_STACK_TOP: u64 = 0xC00000;
 pub const SH_HEAP_BASE: u64 = 0x110_0000;
 /// One-past-the-end of the shell's whole address space.
 pub const SH_ADDRESS_SPACE_END: u64 = SH_HEAP_BASE + USER_HEAP_SIZE as u64;
+
+/// Base address of init's code/data (its ELF link base).
+/// Init is the third program slot (Batch 13): its window sits
+/// directly above the shell's — code at 0xC00000, where the
+/// shell's stack top ends.
+pub const INIT_CODE_BASE: u64 = 0xC00000;
+/// Top (one-past-the-end) of init's user stack.
+pub const INIT_STACK_TOP: u64 = 0x100_0000;
+/// Base address of init's heap region.
+pub const INIT_HEAP_BASE: u64 = 0x120_0000;
+/// One-past-the-end of init's whole address space.
+pub const INIT_ADDRESS_SPACE_END: u64 = INIT_HEAP_BASE + USER_HEAP_SIZE as u64;
 
 /// The address layout of one userspace program slot: where its
 /// code, stack, and heap live. Two programs share one page table
@@ -138,6 +153,18 @@ pub const SH_LAYOUT: UserLayout = UserLayout {
     stack_top: SH_STACK_TOP,
     stack_size: USER_STACK_SIZE,
     heap_base: SH_HEAP_BASE,
+    heap_size: USER_HEAP_SIZE,
+};
+
+/// The init slot (Batch 13): the next window up — code at
+/// 0xC00000, stack top 0x1000000, heap 0x1200000. No interval
+/// overlaps the shell's or hello's (see [`layouts_overlap`]).
+pub const INIT_LAYOUT: UserLayout = UserLayout {
+    code_base: INIT_CODE_BASE,
+    image_end: INIT_STACK_TOP,
+    stack_top: INIT_STACK_TOP,
+    stack_size: USER_STACK_SIZE,
+    heap_base: INIT_HEAP_BASE,
     heap_size: USER_HEAP_SIZE,
 };
 
@@ -189,6 +216,16 @@ pub static HELLO_ELF: &[u8] = &[];
 pub static SH_ELF: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/sh"));
 #[cfg(test)]
 pub static SH_ELF: &[u8] = &[];
+
+/// The embedded init ELF (`rustos-init`), placed in `OUT_DIR` by
+/// `build.rs` (Batch 13). Same empty-placeholder rule as
+/// [`HELLO_ELF`]: a missing init boots without any userspace
+/// program at all, loudly — init is the only program the kernel
+/// loads directly, so without it nothing else starts either.
+#[cfg(not(test))]
+pub static INIT_ELF: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/init"));
+#[cfg(test)]
+pub static INIT_ELF: &[u8] = &[];
 
 /// Mapped user intervals, as (start, end) pairs, in the order the
 /// loader mapped them: ELF segments, the user stack, the user heap.
@@ -543,6 +580,120 @@ pub fn load_user_program(
     })
 }
 
+/// What went wrong spawning a program by name (see [`spawn_program`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SpawnError {
+    /// No program by that name in the spawn table.
+    UnknownProgram,
+    /// The spawn context (page-table mapper + frame allocator)
+    /// was never installed — `spawn` before the kernel finished
+    /// booting. A kernel bug, not a caller error.
+    NotReady,
+    /// The program failed to load (see [`LoadError`]).
+    Load(LoadError),
+}
+
+impl From<LoadError> for SpawnError {
+    fn from(e: LoadError) -> Self {
+        SpawnError::Load(e)
+    }
+}
+
+/// The programs `spawn` can start, by name: the embedded ELFs and
+/// their slots. Init itself is NOT in the table — init is loaded
+/// once at boot by `kernel_main`, and a second init would supervise
+/// nothing (its children would belong to the first init). The
+/// table is the only place names map to programs, so a typo'd name
+/// is `-ESRCH`, never a wrong program.
+pub static SPAWN_PROGRAMS: &[(&str, &[u8], &UserLayout)] =
+    &[("hello", HELLO_ELF, &HELLO_LAYOUT), ("sh", SH_ELF, &SH_LAYOUT)];
+
+/// Look a program name up in [`SPAWN_PROGRAMS`]: the static name,
+/// its embedded ELF, and its slot layout. Pure, so host tests can
+/// pin the table without a mapper.
+pub fn lookup_program(
+    name: &str,
+) -> Option<(&'static str, &'static [u8], &'static UserLayout)> {
+    SPAWN_PROGRAMS
+        .iter()
+        .find(|(n, _, _)| *n == name)
+        .map(|(n, elf, layout)| (*n, *elf, *layout))
+}
+
+/// The page-table mapper and frame allocator `spawn` loads through,
+/// installed once by `kernel_main` after the boot mappings are
+/// done. They live in statics because the `spawn` syscall handler
+/// has no other way to reach them — the dispatcher only hands
+/// handlers a `&mut dyn SyscallDevices`. `kernel_main` keeps its
+/// locals until the install (VGA + heap init still need them),
+/// then moves them here; after that the locals are gone and every
+/// load goes through [`spawn_program`].
+///
+/// Locking: the two locks are taken together, dropped before
+/// `add_user_task` takes `SCHEDULER` — so the order is always
+/// mapper/allocator -> scheduler, never the reverse (no other path
+/// takes SCHEDULER and then a mapper lock). Both are taken with
+/// interrupts off (the syscall gate), so no IRQ can interleave.
+static SPAWN_MAPPER: Mutex<Option<OffsetPageTable<'static>>> = Mutex::new(None);
+static SPAWN_ALLOCATOR: Mutex<Option<BootInfoFrameAllocator>> = Mutex::new(None);
+
+/// Install the spawn context (see the statics above). Called once
+/// by `kernel_main`; calling it twice replaces the context, which
+/// nothing does.
+pub fn install_spawn_context(mapper: OffsetPageTable<'static>, allocator: BootInfoFrameAllocator) {
+    *SPAWN_MAPPER.lock() = Some(mapper);
+    *SPAWN_ALLOCATOR.lock() = Some(allocator);
+}
+
+/// Spawn a program by name: look it up in [`SPAWN_PROGRAMS`],
+/// load it into its slot through the installed spawn context,
+/// and register it as a ring-3 task (which creates its mailbox
+/// and prints the `task:` line). Prints the `userspace: <name>
+/// loaded:` line (serial + VGA), mirroring what `kernel_main`
+/// used to print for its hardcoded loads — so the boot log keeps
+/// the same shape whether the program was loaded at boot (init)
+/// or spawned later (sh, hello).
+///
+/// Not host-testable: it maps pages and registers a task (the
+/// `cli` in `add_user_task` alone faults on the host) — the
+/// on-box boot is the proof, as with the switch/block paths.
+/// The pure parts (the table, the lookup, the layouts) are
+/// host-tested below.
+pub fn spawn_program(name: &str) -> Result<TaskId, SpawnError> {
+    let (static_name, elf, layout) = lookup_program(name).ok_or(SpawnError::UnknownProgram)?;
+    let loaded = {
+        let mut mapper = SPAWN_MAPPER.lock();
+        let mut allocator = SPAWN_ALLOCATOR.lock();
+        let mapper = mapper.as_mut().ok_or(SpawnError::NotReady)?;
+        let allocator = allocator.as_mut().ok_or(SpawnError::NotReady)?;
+        load_user_program(mapper, allocator, elf, layout)?
+    };
+    crate::serial_println!(
+        "userspace: {} loaded: entry={:#x} user_rsp={:#x} segments={} heap={:#x}+{:#x}",
+        static_name,
+        loaded.entry,
+        loaded.user_rsp,
+        loaded.segments,
+        loaded.heap_base,
+        loaded.heap_size
+    );
+    crate::println!(
+        "userspace: {} loaded: entry={:#x} user_rsp={:#x} segments={} heap={:#x}+{:#x}",
+        static_name,
+        loaded.entry,
+        loaded.user_rsp,
+        loaded.segments,
+        loaded.heap_base,
+        loaded.heap_size
+    );
+    Ok(crate::interrupts::add_user_task(
+        static_name,
+        5,
+        loaded.entry,
+        loaded.user_rsp,
+    ))
+}
+
 /// Map flags for a segment, from its ELF flags — pure, so host
 /// tests can pin the mapping (R_X -> executable, R_W -> writable,
 /// everything user-accessible, non-executable unless PF_X).
@@ -691,7 +842,7 @@ mod tests {
         // The shell's initial rsp is 8 mod 16 with room for the
         // StartInfo below its stack top, like hello's.
         let rsp = SH_STACK_TOP - START_INFO_OFFSET;
-        assert_eq!(rsp, 0xbfff_e8);
+        assert_eq!(rsp, 0x00bf_ffe8);
         assert_eq!(rsp % 16, 8);
         assert!(rsp + 16 <= SH_STACK_TOP);
         // The two slots share one page table: no interval of one
@@ -706,6 +857,57 @@ mod tests {
         let mut shifted = SH_LAYOUT;
         shifted.heap_base = USER_HEAP_BASE;
         assert!(layouts_overlap(&HELLO_LAYOUT, &shifted));
+    }
+
+    #[test]
+    fn init_slot_layout_is_sane_and_does_not_overlap_hello_or_shell() {
+        // The init slot (Batch 13): code where the shell's stack
+        // top ends, stack top a window above, heap above the
+        // shell's heap.
+        assert_eq!(INIT_CODE_BASE, 0xC00000);
+        assert_eq!(INIT_STACK_TOP, 0x100_0000);
+        assert_eq!(INIT_HEAP_BASE, 0x120_0000);
+        assert_eq!(INIT_ADDRESS_SPACE_END, 0x121_0000);
+        assert_eq!(INIT_LAYOUT.code_base, INIT_CODE_BASE);
+        assert_eq!(INIT_LAYOUT.image_end, INIT_STACK_TOP);
+        assert_eq!(INIT_LAYOUT.stack_top, INIT_STACK_TOP);
+        assert_eq!(INIT_LAYOUT.stack_size, USER_STACK_SIZE);
+        assert_eq!(INIT_LAYOUT.heap_base, INIT_HEAP_BASE);
+        assert_eq!(INIT_LAYOUT.heap_size, USER_HEAP_SIZE);
+        // The init's initial rsp is 8 mod 16 with room for the
+        // StartInfo below its stack top, like hello's and sh's.
+        let rsp = INIT_STACK_TOP - START_INFO_OFFSET;
+        assert_eq!(rsp, 0x00ff_ffe8);
+        assert_eq!(rsp % 16, 8);
+        assert!(rsp + 16 <= INIT_STACK_TOP);
+        // All three slots share one page table: no interval of one
+        // may overlap any interval of another.
+        assert!(!layouts_overlap(&INIT_LAYOUT, &HELLO_LAYOUT));
+        assert!(!layouts_overlap(&HELLO_LAYOUT, &INIT_LAYOUT));
+        assert!(!layouts_overlap(&INIT_LAYOUT, &SH_LAYOUT));
+        assert!(!layouts_overlap(&SH_LAYOUT, &INIT_LAYOUT));
+        assert!(!layouts_overlap(&HELLO_LAYOUT, &SH_LAYOUT));
+    }
+
+    #[test]
+    fn lookup_program_finds_hello_and_sh_but_not_init_or_unknown() {
+        // The spawn table is exactly hello + sh, in that order:
+        // init is loaded at boot by kernel_main and never spawned,
+        // and a typo'd name must resolve to nothing (the syscall
+        // turns that into -ESRCH), never to the wrong program.
+        assert_eq!(SPAWN_PROGRAMS.len(), 2);
+        assert_eq!(SPAWN_PROGRAMS[0].0, "hello");
+        assert_eq!(SPAWN_PROGRAMS[1].0, "sh");
+        let (name, _elf, layout) = lookup_program("hello").expect("hello is spawnable");
+        assert_eq!(name, "hello");
+        assert_eq!(layout.code_base, USER_CODE_BASE);
+        let (name, _elf, layout) = lookup_program("sh").expect("sh is spawnable");
+        assert_eq!(name, "sh");
+        assert_eq!(layout.code_base, SH_CODE_BASE);
+        assert!(lookup_program("init").is_none());
+        assert!(lookup_program("hell").is_none());
+        assert!(lookup_program("").is_none());
+        assert!(lookup_program("HELLO").is_none());
     }
 
     #[test]

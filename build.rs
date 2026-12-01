@@ -1,20 +1,21 @@
-// Build script: embed the userspace programs (rustos-hello and
-// rustos-sh) into the kernel image.
+// Build script: embed the userspace programs (rustos-hello,
+// rustos-sh, and rustos-init) into the kernel image.
 //
 // The kernel carries the programs as embedded ELFs (see
 // `src/userspace.rs`): there is no filesystem or ramdisk to load
 // them from at boot, so each ELF is baked into the kernel binary
 // via `include_bytes!(concat!(env!("OUT_DIR"), "/hello"))` (and
-// `/sh` for the shell).
+// `/sh` for the shell, `/init` for init).
 //
-// The orchestrator builds rustos-hello and rustos-sh before the
-// kernel, so in the normal flow the ELFs are at
+// The orchestrator builds rustos-hello, rustos-sh, and rustos-init
+// before the kernel, so in the normal flow the ELFs are at
 // `../rustos-hello/target/x86_64-unknown-none/debug/hello` (and
-// the matching `../rustos-sh/.../sh`) (release as a fallback). If
-// one is not there yet (e.g. `cargo test` on a fresh checkout), an
-// empty placeholder is written instead: the kernel still compiles
-// and boots, but reports `MissingElf` and runs without that
-// userspace program (see `src/userspace.rs`).
+// the matching `../rustos-sh/.../sh` and
+// `../rustos-init/.../init`) (release as a fallback). If one is
+// not there yet (e.g. `cargo test` on a fresh checkout), an empty
+// placeholder is written instead: the kernel still compiles and
+// boots, but reports `MissingElf` and runs without that userspace
+// program (see `src/userspace.rs`).
 
 use std::path::PathBuf;
 
@@ -47,4 +48,5 @@ fn main() {
     let out = PathBuf::from(std::env::var("OUT_DIR").unwrap());
     embed(&out, "hello", "rustos-hello", "hello");
     embed(&out, "sh", "rustos-sh", "sh");
+    embed(&out, "init", "rustos-init", "init");
 }
