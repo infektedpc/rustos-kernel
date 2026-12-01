@@ -5,4 +5,9 @@
 # automatically whenever cargo runs inside this directory.
 channel = "nightly"
 components = ["rust-src", "llvm-tools-preview"]
-targets = ["x86_64-unknown-none"]
+# riscv64gc-unknown-none-elf: Phase 0 of the RISC-V port — the HAL +
+# the kernel lib's riscv64 skeleton check against it (`cargo check
+# --target riscv64gc-unknown-none-elf --lib`). The riscv64 kernel
+# *binary* is Phase 1 (no `_start` under OpenSBI yet), so the target
+# is listed here for the check, not for a boot.
+targets = ["x86_64-unknown-none", "riscv64gc-unknown-none-elf"]

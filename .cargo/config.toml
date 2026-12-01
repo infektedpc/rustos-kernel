@@ -6,3 +6,12 @@
 # which has no OS to run them under.)
 [build]
 target = "x86_64-unknown-none"
+
+# RISC-V kernel link (Phase 1 of the RISC-V port): the riscv64
+# kernel ELF needs its own linker script (origin 0x80200000,
+# `.text._start` first — see linker-riscv64.ld). The script path is
+# relative to this repo (cargo runs rustc with the package dir as
+# its working directory). Only the riscv64 target gets it; the
+# x86_64 kernel is linked by the bootloader crate.
+[target.riscv64gc-unknown-none-elf]
+rustflags = ["-C", "link-arg=-Tlinker-riscv64.ld"]

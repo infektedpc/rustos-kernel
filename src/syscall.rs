@@ -67,10 +67,11 @@
 //!   the PS/2 key ring (see [`fill_stdin_buffer`]). **Non-blocking**:
 //!   it returns the bytes already waiting (up to `len`), or
 //!   `-EAGAIN` when both sources are empty — it never blocks, because
-//!   there are no tasks to sleep yet. Other fds are `-EBADF`. This
-//!   deliberately differs from `rustos-process`'s model dispatch,
-//!   which returns 0 (EOF) for stdin: the real kernel has live
-//!   serial input, so EOF would be a lie.
+//!   there are no tasks to sleep yet. A file fd streams file bytes
+//!   (Batch 14 — see the `open` bullet below); any other fd is
+//!   `-EBADF`. This deliberately differs from `rustos-process`'s
+//!   model dispatch, which returns 0 (EOF) for stdin: the real
+//!   kernel has live serial input, so EOF would be a lie.
 //! * `uptime` (1000): milliseconds since boot (PIT ticks * 10 at
 //!   100 Hz). RustOS-private number — Linux has no uptime syscall
 //!   (see `rustos-process`). Added in Batch 9 for the shell's
@@ -98,14 +99,26 @@
 //!   is `-ESRCH`; a spawn before the kernel installed its spawn
 //!   context is `-ENOSYS`.
 //!
-//! The other defined numbers — `open` (2), `close` (3), `wait`
-//! (61) — return `-ENOSYS`. That is deliberate: there is no
-//! filesystem mounted for `open`, no open files for `close`, and
-//! no process reaping for `wait` (init supervises through the
-//! Batch 12 mailbox instead — see [`crate::interrupts::notify_init_of_exit`]).
-//! Faking success for any of them would be a stub; `-ENOSYS`
-//! says plainly "not implemented yet". Unknown numbers also
-//! return `-ENOSYS`, never a fault.
+//! * `open` (2, Batch 14): `path` (NUL-terminated user string,
+//!   up to 256 bytes — see [`read_user_cstr`]) and `flags` —
+//!   `O_RDONLY` (0) for a file, `O_DIRECTORY` for a directory.
+//!   Resolves the path in the installed ramdisk root fs (see
+//!   [`crate::fs`]): unknown path is `-ENOENT`, a directory
+//!   opened without `O_DIRECTORY` is `-EISDIR`, a file opened
+//!   with it is `-ENOTDIR`, write access is `-EINVAL` (the fs is
+//!   read-only), and a full fd table is `-EMFILE`. Returns the new
+//!   fd (>= 3; 0/1/2 stay stdio). No ramdisk installed is
+//!   `-ENOENT`.
+//! * `read` (0, Batch 14): fd 0 is stdin as before; a file fd
+//!   streams bytes from the fd's offset (advancing it, 0 at EOF),
+//!   and a directory fd returns one entry line per call
+//!   (`"name\n"` / `"name/\n"`, 0 at EOF, `-EINVAL` when the
+//!   buffer cannot hold one line). Any other fd is `-EBADF`.
+//! * `close` (3, Batch 14): frees the fd in the calling task's
+//!   table. Closing stdio or an unopened fd is `-EBADF`.
+//! * `wait` (61) returns `-ENOSYS`: no process reaping — init
+//!   supervises through the mailbox instead (see
+//!   [`crate::interrupts::notify_init_of_exit`]).
 //!
 //! ## IPC (Batch 12)
 //!
@@ -156,18 +169,26 @@
 //! never issue it).
 
 use rustos_syscall::lookup;
+/// The x86 page-table address type — the shared dispatcher core
+/// above never touches it; only the x86 entry tail below
+/// (`syscall_entry_addr`) does.
+#[cfg(target_arch = "x86_64")]
 use x86_64::VirtAddr;
 
-/// The syscall trap vector: `int 0x80`.
+/// The syscall trap vector: `int 0x80` (x86_64 only — riscv64
+/// traps with `ecall` instead).
+#[cfg(target_arch = "x86_64")]
 pub const SYSCALL_VECTOR: u8 = 0x80;
 
 /// Syscall numbers, errnos, and names, re-exported from
 /// `rustos-syscall` (the single source of truth, Batch 12) so
 /// they can never drift from `rustos-libc`.
 pub use rustos_syscall::{
-    syscall_name, ERR_AGAIN, ERR_BADF, ERR_FAULT, ERR_INVAL, ERR_NOMEM, ERR_NOSYS, ERR_SRCH,
-    FD_STDERR, FD_STDIN, FD_STDOUT, SYS_CLOSE, SYS_EXIT, SYS_GETPID, SYS_MSG_RECV, SYS_MSG_SEND,
-    SYS_MSG_TRY_RECV, SYS_OPEN, SYS_READ, SYS_SPAWN, SYS_UPTIME, SYS_WAIT, SYS_WRITE, SYS_YIELD,
+    syscall_name, ERR_AGAIN, ERR_BADF, ERR_FAULT, ERR_HOSTUNREACH, ERR_INVAL, ERR_IO, ERR_ISDIR,
+    ERR_MFILE, ERR_NOENT, ERR_NOMEM, ERR_NOSYS, ERR_NOTDIR, ERR_SRCH, ERR_TIMEDOUT, FD_STDERR,
+    FD_STDIN, FD_STDOUT, O_CREAT, O_DIRECTORY, O_TRUNC, O_WRONLY, SYS_CLOSE, SYS_EXIT, SYS_GETPID,
+    SYS_MSG_RECV, SYS_MSG_SEND, SYS_MSG_TRY_RECV, SYS_OPEN, SYS_PING, SYS_READ, SYS_SPAWN,
+    SYS_UPTIME, SYS_WAIT, SYS_WRITE, SYS_YIELD,
 };
 /// What a syscall did, re-exported from `rustos-syscall`:
 /// `Returned` carries the value that goes back in the caller's
@@ -236,6 +257,51 @@ pub trait SyscallDevices {
     /// `Err(-EINVAL)` bad ELF, `Err(-ENOMEM)` map/frame failure.
     /// `argv` is ignored in v1 — programs receive no arguments.
     fn spawn(&mut self, name: &str) -> Result<u32, i64>;
+    /// Open `path` in the installed root fs (Batch 14, Batch 15):
+    /// the disk when mounted, the ramdisk otherwise. `Ok(fd)` is
+    /// the new fd (>= 3) in the calling task's table;
+    /// `Err(-ENOENT)` unknown path or no fs installed,
+    /// `Err(-EISDIR)` a directory opened without `O_DIRECTORY`,
+    /// `Err(-ENOTDIR)` a file opened with it, `Err(-EINVAL)`
+    /// a bad path (or a directory opened for writing on the
+    /// disk), `Err(-EMFILE)` the task's fd table is full. On the
+    /// disk, `O_CREAT` creates a missing file, `O_TRUNC`
+    /// empties an existing one, `O_APPEND` starts at its size.
+    fn fs_open(&mut self, path: &str, flags: u64) -> Result<u64, i64>;
+    /// Read up to `buf.len()` bytes from the calling task's fd
+    /// `fd` (Batch 14): file bytes at the fd's offset (advancing
+    /// it), or one directory entry line per call. `Ok(n)` is the
+    /// byte count, 0 at EOF; `Err(-EBADF)` unknown fd,
+    /// `Err(-EINVAL)` a directory line bigger than the buffer.
+    /// Never blocks — the reads are memory copies.
+    fn fs_read(&mut self, fd: u64, buf: &mut [u8]) -> Result<usize, i64>;
+    /// Write `buf.len()` bytes at the calling task's fd `fd`'s
+    /// offset (Batch 15): disk fds only — the ramdisk is
+    /// read-only. `Ok(n)` is the bytes written and the fd's
+    /// offset advances; the bytes are flushed to the disk before
+    /// this returns. `Err(-EBADF)` unknown fd, or no disk
+    /// mounted (a ramdisk fd, or any fd on a ramdisk-only boot),
+    /// `Err(-EISDIR)` a directory fd, `Err(-EFBIG)` the write
+    /// would push the file past rustfs's 48 KiB cap,
+    /// `Err(-ENOSPC)` the partition is full, `Err(-EIO)` the
+    /// flush failed. Never blocks — the write is a memory splice
+    /// plus a synchronous flush.
+    fn fs_write(&mut self, fd: u64, buf: &[u8]) -> Result<usize, i64>;
+    /// Close `fd` in the calling task's table (Batch 14): `Ok(())`
+    /// frees the slot; `Err(-EBADF)` stdio or an unopened fd.
+    fn fs_close(&mut self, fd: u64) -> Result<(), i64>;
+    /// Ping `target` (four octets packed big-endian, Phase 7):
+    /// `Ok(ms)` is the ICMP echo round-trip in milliseconds;
+    /// `Err(-ENOSYS)` no network device (the default — x86 has
+    /// none, and riscv before `init_net` runs), `Err(-EHOSTUNREACH)`
+    /// the ARP request was never answered, `Err(-ETIMEDOUT)` the
+    /// echo request was never answered, `Err(-EIO)` a transmit
+    /// failure. The default body is `-ENOSYS`, so backends
+    /// without a network compile unchanged.
+    fn ping(&mut self, target_ip: u32) -> Result<u64, i64> {
+        let _ = target_ip;
+        Err(ERR_NOSYS)
+    }
 }
 
 /// Fill `buf` from the two stdin sources, in order: serial bytes
@@ -376,8 +442,8 @@ pub type DispatchHandler =
 pub static DISPATCH_TABLE: &[(u64, &str, DispatchHandler)] = &[
     (SYS_READ, "read", handle_read),
     (SYS_WRITE, "write", handle_write),
-    (SYS_OPEN, "open", handle_unimplemented),
-    (SYS_CLOSE, "close", handle_unimplemented),
+    (SYS_OPEN, "open", handle_open),
+    (SYS_CLOSE, "close", handle_close),
     (SYS_YIELD, "yield", handle_yield),
     (SYS_GETPID, "getpid", handle_getpid),
     (SYS_SPAWN, "spawn", handle_spawn),
@@ -387,14 +453,12 @@ pub static DISPATCH_TABLE: &[(u64, &str, DispatchHandler)] = &[
     (SYS_MSG_SEND, "msg_send", handle_msg_send),
     (SYS_MSG_RECV, "msg_recv", handle_msg_recv),
     (SYS_MSG_TRY_RECV, "msg_try_recv", handle_msg_try_recv),
+    (SYS_PING, "ping", handle_ping),
 ];
 
 fn handle_read(a0: u64, a1: u64, a2: u64, devices: &mut dyn SyscallDevices) -> SyscallOutcome {
     use SyscallOutcome::*;
     let user = devices.is_user_caller();
-    if a0 != FD_STDIN {
-        return Returned(ERR_BADF);
-    }
     let len = match checked_len(a2) {
         Ok(l) => l,
         Err(e) => return Returned(e),
@@ -406,20 +470,58 @@ fn handle_read(a0: u64, a1: u64, a2: u64, devices: &mut dyn SyscallDevices) -> S
         Ok(b) => b,
         Err(e) => return Returned(e),
     };
-    match devices.read_stdin(buf) {
+    if a0 == FD_STDIN {
+        return match devices.read_stdin(buf) {
+            Ok(n) => Returned(n as i64),
+            Err(e) => Returned(e),
+        };
+    }
+    // Batch 14: a file or directory fd — the fd table owns the
+    // offset/cursor, the fs owns the bytes. Any other fd is -EBADF.
+    match devices.fs_read(a0, buf) {
         Ok(n) => Returned(n as i64),
         Err(e) => Returned(e),
+    }
+}
+
+/// `open` (2, Batch 14): `a0` is the path pointer (NUL-terminated
+/// user string, up to 256 bytes — the shell's `MAX_LINE` — not
+/// `spawn`'s 32), `a1` is the flags. Returns the new fd, or the
+/// negative errno from the path read / the fs open (see
+/// [`SyscallDevices::fs_open`]).
+fn handle_open(
+    a0: u64,
+    a1: u64,
+    _a2: u64,
+    devices: &mut dyn SyscallDevices,
+) -> SyscallOutcome {
+    let path = match read_user_cstr(a0, 256, devices.is_user_caller()) {
+        Ok(p) => p,
+        Err(e) => return SyscallOutcome::Returned(e),
+    };
+    match devices.fs_open(&path, a1) {
+        Ok(fd) => SyscallOutcome::Returned(fd as i64),
+        Err(e) => SyscallOutcome::Returned(e),
+    }
+}
+
+/// `close` (3, Batch 14): `a0` is the fd. Returns 0, or `-EBADF`
+/// for stdio or an unopened fd.
+fn handle_close(
+    a0: u64,
+    _a1: u64,
+    _a2: u64,
+    devices: &mut dyn SyscallDevices,
+) -> SyscallOutcome {
+    match devices.fs_close(a0) {
+        Ok(()) => SyscallOutcome::Returned(0),
+        Err(e) => SyscallOutcome::Returned(e),
     }
 }
 
 fn handle_write(a0: u64, a1: u64, a2: u64, devices: &mut dyn SyscallDevices) -> SyscallOutcome {
     use SyscallOutcome::*;
     let user = devices.is_user_caller();
-    let to_stdout = match a0 {
-        FD_STDOUT => true,
-        FD_STDERR => false,
-        _ => return Returned(ERR_BADF),
-    };
     let len = match checked_len(a2) {
         Ok(l) => l,
         Err(e) => return Returned(e),
@@ -431,12 +533,17 @@ fn handle_write(a0: u64, a1: u64, a2: u64, devices: &mut dyn SyscallDevices) -> 
         Ok(b) => b,
         Err(e) => return Returned(e),
     };
-    let n = if to_stdout {
-        devices.write_stdout(bytes)
-    } else {
-        devices.write_stderr(bytes)
-    };
-    Returned(n as i64)
+    match a0 {
+        FD_STDOUT => Returned(devices.write_stdout(bytes) as i64),
+        FD_STDERR => Returned(devices.write_stderr(bytes) as i64),
+        // Batch 15: any other fd is a file fd — the disk fs owns
+        // it (a ramdisk fd, or any fd with no disk mounted, is
+        // -EBADF from `fs_write`, not from here).
+        _ => match devices.fs_write(a0, bytes) {
+            Ok(n) => Returned(n as i64),
+            Err(e) => Returned(e),
+        },
+    }
 }
 
 fn handle_yield(_a0: u64, _a1: u64, _a2: u64, devices: &mut dyn SyscallDevices) -> SyscallOutcome {
@@ -456,10 +563,10 @@ fn handle_exit(a0: u64, _a1: u64, _a2: u64, _devices: &mut dyn SyscallDevices) -
     SyscallOutcome::Exited(a0 as i32)
 }
 
-/// A defined syscall the kernel does not implement yet: `open`
-/// (no filesystem mounted), `close` (no open files), `wait` (no
-/// process reaping — init supervises through the mailbox).
-/// `-ENOSYS`, never fake success.
+/// A defined syscall the kernel does not implement yet: `wait`
+/// (no process reaping — init supervises through the mailbox).
+/// `-ENOSYS`, never fake success. (`open` and `close` used to
+/// live here too; Batch 14 implemented them against the ramdisk.)
 fn handle_unimplemented(
     _a0: u64,
     _a1: u64,
@@ -516,6 +623,26 @@ fn handle_msg_try_recv(
     match devices.ipc_try_recv(buf) {
         Ok(n) => Returned(n as i64),
         Err(e) => Returned(e),
+    }
+}
+
+/// `ping` (1004, Phase 7): `a0` is the target IP, four octets
+/// packed big-endian (the way `rustos-libc` passes it). Returns
+/// the ICMP echo round-trip in milliseconds, or the negative
+/// errno from the devices (`-ENOSYS` with no network — the
+/// default on x86, which has no net device — `-EHOSTUNREACH`
+/// on an ARP timeout, `-ETIMEDOUT` on an ICMP timeout,
+/// `-EIO` on a transmit failure). No buffer to validate: the
+/// whole exchange happens in the kernel.
+fn handle_ping(
+    a0: u64,
+    _a1: u64,
+    _a2: u64,
+    devices: &mut dyn SyscallDevices,
+) -> SyscallOutcome {
+    match devices.ping(a0 as u32) {
+        Ok(ms) => SyscallOutcome::Returned(ms as i64),
+        Err(e) => SyscallOutcome::Returned(e),
     }
 }
 
@@ -600,8 +727,16 @@ fn handle_spawn(
 
 /// The real device set: COM1 serial, the VGA text buffer, and the
 /// scheduler. Unit struct — all state lives in the crate's statics.
+///
+/// x86_64-only: the riscv64 backend provides its own
+/// [`RiscvDevices`](crate::arch::riscv64::syscall::RiscvDevices)
+/// (SBI/UART console, the riscv task state) — the dispatcher core
+/// above is backend-agnostic, and this is the x86 half of the
+/// `SyscallDevices` trait.
+#[cfg(target_arch = "x86_64")]
 pub struct KernelDevices;
 
+#[cfg(target_arch = "x86_64")]
 impl KernelDevices {
     /// Write `bytes` to serial, and to VGA as well when `to_vga`.
     /// Lock order is serial first, then VGA, then the framebuffer
@@ -644,6 +779,7 @@ impl KernelDevices {
     }
 }
 
+#[cfg(target_arch = "x86_64")]
 impl SyscallDevices for KernelDevices {
     fn write_stdout(&mut self, bytes: &[u8]) -> usize {
         Self::write_console(bytes, true)
@@ -707,6 +843,54 @@ impl SyscallDevices for KernelDevices {
             | Err(SpawnError::Load(LoadError::FrameAllocationFailed)) => Err(ERR_NOMEM),
         }
     }
+
+    fn fs_open(&mut self, path: &str, flags: u64) -> Result<u64, i64> {
+        // Resolve first (no fs, no fd), then allocate the slot:
+        // a failed open must not consume an fd.
+        let entry = crate::fs::open_installed(path, flags)?;
+        crate::interrupts::current_task_alloc_fd(entry).ok_or(ERR_MFILE)
+    }
+
+    fn fs_read(&mut self, fd: u64, buf: &mut [u8]) -> Result<usize, i64> {
+        // Take the entry out of the table, read through the fs,
+        // and put the advanced entry back. The two scheduler
+        // locks are separate, short, and never nested under the
+        // fs lock (or each other): the fs read runs between them.
+        let entry = crate::interrupts::current_task_fd(fd).ok_or(ERR_BADF)?;
+        let (n, entry) = crate::fs::read_installed(entry, buf)?;
+        if !crate::interrupts::current_task_set_fd(fd, entry) {
+            // The fd vanished mid-read (it cannot — the caller
+            // owns it and the syscall runs atomically against
+            // IRQs — but never silently drop the advance).
+            return Err(ERR_BADF);
+        }
+        Ok(n)
+    }
+
+    fn fs_write(&mut self, fd: u64, buf: &[u8]) -> Result<usize, i64> {
+        // The same take-write-put-back shape as `fs_read`: the
+        // entry leaves the table, the fs writes + flushes to the
+        // disk, and the advanced entry goes back. A failed write
+        // (or flush) leaves the entry un-advanced in the table —
+        // the table still holds the original entry, so a retry
+        // re-writes the same bytes at the same offset.
+        let entry = crate::interrupts::current_task_fd(fd).ok_or(ERR_BADF)?;
+        let (n, entry) = crate::fs::write_installed(entry, buf)?;
+        if !crate::interrupts::current_task_set_fd(fd, entry) {
+            return Err(ERR_BADF);
+        }
+        Ok(n)
+    }
+
+    fn fs_close(&mut self, fd: u64) -> Result<(), i64> {
+        // Stdio (0/1/2) is never in the table, so it fails here
+        // exactly like an unopened fd.
+        if crate::interrupts::current_task_close_fd(fd) {
+            Ok(())
+        } else {
+            Err(ERR_BADF)
+        }
+    }
 }
 
 /// The Rust half of the vector-0x80 handler, called from the
@@ -718,6 +902,11 @@ impl SyscallDevices for KernelDevices {
 /// either — see `exit_current_task`). Exiting pid 0 (the kernel
 /// itself, or no task at all) has nowhere to switch to, so it prints
 /// the exit and halts, as in Batch 6.
+///
+/// x86_64-only: the riscv64 entry is
+/// [`riscv_syscall_entry`](crate::arch::riscv64::syscall::riscv_syscall_entry),
+/// same shape over `RiscvDevices`.
+#[cfg(target_arch = "x86_64")]
 #[no_mangle]
 pub extern "C" fn rustos_syscall_entry(number: u64, a0: u64, a1: u64, a2: u64) -> i64 {
     let mut devices = KernelDevices;
@@ -760,6 +949,7 @@ pub extern "C" fn rustos_syscall_entry(number: u64, a0: u64, a1: u64, a2: u64) -
 // -16`): the stub cannot know the caller's alignment, and the Rust
 // dispatcher may use SSE. The saved registers sit above `rbp` and
 // are untouched by the alignment or the call's return address.
+#[cfg(target_arch = "x86_64")]
 core::arch::global_asm!(
     ".text",
     ".globl syscall_entry",
@@ -810,11 +1000,13 @@ core::arch::global_asm!(
     "iretq",
 );
 
+#[cfg(target_arch = "x86_64")]
 extern "C" {
     fn syscall_entry();
 }
 
 /// Address of the vector-0x80 assembly stub, for the IDT gate.
+#[cfg(target_arch = "x86_64")]
 pub fn syscall_entry_addr() -> VirtAddr {
     VirtAddr::new(syscall_entry as *const () as u64)
 }
@@ -824,7 +1016,7 @@ pub fn syscall_entry_addr() -> VirtAddr {
 /// result in `rax`). Only compiled into the kernel binary, never
 /// into host tests: on the host an `int 0x80` would hit the Linux
 /// 32-bit compat entry instead of this kernel.
-#[cfg(not(test))]
+#[cfg(all(not(test), target_arch = "x86_64"))]
 pub fn invoke_syscall(number: u64, a0: u64, a1: u64, a2: u64) -> i64 {
     let ret: i64;
     unsafe {
@@ -871,7 +1063,7 @@ pub fn invoke_syscall(number: u64, a0: u64, a1: u64, a2: u64) -> i64 {
 /// now, so hello's first line only prints if the `syscall`
 /// instruction works, and the first fast trap prints
 /// `syscall: fast entry live` on serial.
-#[cfg(not(test))]
+#[cfg(all(not(test), target_arch = "x86_64"))]
 pub fn self_test() {
     let msg = b"syscall test: write ok\n";
     let ret = invoke_syscall(SYS_WRITE, FD_STDOUT, msg.as_ptr() as u64, msg.len() as u64);
@@ -981,6 +1173,95 @@ pub fn self_test() {
     crate::println!("syscall self-test: done");
 }
 
+/// Filesystem self-test (Batch 14): open the seed file through
+/// the real dispatcher, read it back, and close it. Runs in
+/// `kernel_main` after `init_tasks` (the idle task exists by then,
+/// so the fd table has an owner) and before init loads.
+///
+/// Expected output on a working boot:
+/// ```text
+/// fs self-test: open(/hello.txt) -> 3
+/// fs self-test: read -> 19 ("Hello from RustOS!")
+/// fs self-test: close -> 0
+/// ```
+/// A missing ramdisk prints `open -> -2` instead — the boot
+/// continues, and `ls` / `cat` answer the same `-ENOENT` from the
+/// shell.
+#[cfg(all(not(test), target_arch = "x86_64"))]
+pub fn fs_self_test() {
+    let path = b"/hello.txt\0";
+    let fd = invoke_syscall(SYS_OPEN, path.as_ptr() as u64, 0, 0);
+    crate::serial_println!("fs self-test: open(/hello.txt) -> {}", fd);
+    crate::println!("fs self-test: open(/hello.txt) -> {}", fd);
+    if fd < 0 {
+        crate::serial_println!("fs self-test: no ramdisk installed (open -> {})", fd);
+        crate::println!("fs self-test: no ramdisk installed (open -> {})", fd);
+        return;
+    }
+    let mut buf = [0u8; 32];
+    let n = invoke_syscall(SYS_READ, fd as u64, buf.as_mut_ptr() as u64, buf.len() as u64);
+    let got = if n > 0 {
+        core::str::from_utf8(&buf[..n as usize]).unwrap_or("<non-utf8>")
+    } else {
+        "<none>"
+    };
+    crate::serial_println!("fs self-test: read -> {} (\"{}\")", n, got);
+    crate::println!("fs self-test: read -> {} (\"{}\")", n, got);
+    let c = invoke_syscall(SYS_CLOSE, fd as u64, 0, 0);
+    crate::serial_println!("fs self-test: close -> {}", c);
+    crate::println!("fs self-test: close -> {}", c);
+
+    // Batch 15: when the disk is mounted, prove the write path
+    // through the real dispatcher — create /selftest.txt, write,
+    // close, re-open read-only, read back. On a ramdisk-only
+    // boot there is no disk, so the write would be -EBADF and
+    // the line says so instead of failing the boot.
+    if crate::fs::disk_mounted() {
+        let path = b"/selftest.txt\0";
+        let fd = invoke_syscall(
+            SYS_OPEN,
+            path.as_ptr() as u64,
+            (O_WRONLY | O_CREAT | O_TRUNC) as u64,
+            0,
+        );
+        crate::serial_println!("fs self-test: open(/selftest.txt, O_WRONLY|O_CREAT|O_TRUNC) -> {}", fd);
+        crate::println!(
+            "fs self-test: open(/selftest.txt, O_WRONLY|O_CREAT|O_TRUNC) -> {}",
+            fd
+        );
+        if fd >= 0 {
+            let msg = b"selftest\n";
+            let n = invoke_syscall(SYS_WRITE, fd as u64, msg.as_ptr() as u64, msg.len() as u64);
+            crate::serial_println!("fs self-test: write -> {} (\"selftest\\n\")", n);
+            crate::println!("fs self-test: write -> {} (\"selftest\\n\")", n);
+            let c = invoke_syscall(SYS_CLOSE, fd as u64, 0, 0);
+            crate::serial_println!("fs self-test: close -> {}", c);
+            crate::println!("fs self-test: close -> {}", c);
+            let fd = invoke_syscall(SYS_OPEN, path.as_ptr() as u64, 0, 0);
+            crate::serial_println!("fs self-test: reopen(/selftest.txt) -> {}", fd);
+            crate::println!("fs self-test: reopen(/selftest.txt) -> {}", fd);
+            if fd >= 0 {
+                let mut buf = [0u8; 32];
+                let n =
+                    invoke_syscall(SYS_READ, fd as u64, buf.as_mut_ptr() as u64, buf.len() as u64);
+                let got = if n > 0 {
+                    core::str::from_utf8(&buf[..n as usize]).unwrap_or("<non-utf8>")
+                } else {
+                    "<none>"
+                };
+                crate::serial_println!("fs self-test: read -> {} (\"{}\")", n, got);
+                crate::println!("fs self-test: read -> {} (\"{}\")", n, got);
+                let c = invoke_syscall(SYS_CLOSE, fd as u64, 0, 0);
+                crate::serial_println!("fs self-test: close -> {}", c);
+                crate::println!("fs self-test: close -> {}", c);
+            }
+        }
+    } else {
+        crate::serial_println!("fs self-test: no disk mounted (write would be -EBADF)");
+        crate::println!("fs self-test: no disk mounted (write would be -EBADF)");
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1013,6 +1294,23 @@ mod tests {
         /// the fake answers the table — `hello` -> pid 4,
         /// `sh` -> pid 3 — and `-ESRCH` for anything else.
         spawns: Vec<String>,
+        /// Ramdisk image for the Batch 14 file syscalls: the
+        /// fake drives the REAL `crate::fs` functions over it,
+        /// so open/read/close semantics are tested, not mocked.
+        /// Empty means no ramdisk installed (`-ENOENT`).
+        fs_image: Vec<u8>,
+        /// Mounted disk fs for the Batch 15 file syscalls: the
+        /// fake drives the REAL `crate::fs::DiskFs` over a
+        /// `MockBlockDevice`, so the write path — open with
+        /// `O_CREAT`, splice, dirty-block flush — is tested, not
+        /// mocked. `None` means no disk mounted: `open` falls
+        /// back to the ramdisk and `write` is `-EBADF`, exactly
+        /// like the kernel's installed wrappers.
+        disk: Option<crate::fs::DiskFs>,
+        /// This task's fd table (Batch 14): the same shape as
+        /// the scheduler's per-task table, kept local because
+        /// the host has no scheduler running.
+        fds: [Option<rustos_scheduler::OpenFile>; rustos_scheduler::MAX_OPEN_FILES],
     }
 
     /// A staged sender, run while the receiver "sleeps" in
@@ -1042,7 +1340,28 @@ mod tests {
                 ipc: rustos_ipc::Mailboxes::new(),
                 block_hook: None,
                 spawns: Vec::new(),
+                fs_image: Vec::new(),
+                disk: None,
+                fds: [None; rustos_scheduler::MAX_OPEN_FILES],
             }
+        }
+
+        /// Install a ramdisk image for the file-syscall tests.
+        fn with_fs_image(mut self, image: Vec<u8>) -> Self {
+            self.fs_image = image;
+            self
+        }
+
+        /// Mount a disk fs for the write-path tests: the image
+        /// becomes a `Filesystem` plus a `MockBlockDevice` sized
+        /// to it, at first LBA 0 — the same `DiskFs` the kernel
+        /// installs, driven through the same `write_to_disk`.
+        fn with_disk(mut self, image: Vec<u8>) -> Self {
+            let sectors = (image.len() / 512) as u64;
+            let fs = rustos_fs::Filesystem::open(image).unwrap();
+            let dev = rustos_storage::block::MockBlockDevice::new(sectors);
+            self.disk = Some(crate::fs::DiskFs::new(fs, Box::new(dev), 0));
+            self
         }
     }
 
@@ -1110,6 +1429,78 @@ mod tests {
                 _ => Err(ERR_SRCH),
             }
         }
+
+        fn fs_open(&mut self, path: &str, flags: u64) -> Result<u64, i64> {
+            // The disk wins when mounted (Batch 15) — the real
+            // `open_in_disk` over the fake's `DiskFs`; otherwise
+            // the real fs functions over the fake's image. No
+            // ramdisk installed is -ENOENT, exactly like the
+            // kernel's `open_installed`.
+            let entry = if let Some(disk) = self.disk.as_mut() {
+                crate::fs::open_in_disk(disk.fs_mut(), path, flags)?
+            } else {
+                if self.fs_image.is_empty() {
+                    return Err(ERR_NOENT);
+                }
+                crate::fs::open_in(&self.fs_image, path, flags)?
+            };
+            // Allocate the lowest free slot, like the scheduler's
+            // per-task table (see `rustos_scheduler::Task`).
+            for (i, slot) in self.fds.iter_mut().enumerate() {
+                if slot.is_none() {
+                    *slot = Some(entry);
+                    return Ok(rustos_scheduler::FIRST_FD + i as u64);
+                }
+            }
+            Err(ERR_MFILE)
+        }
+
+        fn fs_read(&mut self, fd: u64, buf: &mut [u8]) -> Result<usize, i64> {
+            let slot = match fd.checked_sub(rustos_scheduler::FIRST_FD) {
+                Some(s) if (s as usize) < rustos_scheduler::MAX_OPEN_FILES => s as usize,
+                _ => return Err(ERR_BADF),
+            };
+            let Some(entry) = self.fds[slot] else {
+                return Err(ERR_BADF);
+            };
+            let (n, entry) = if let Some(disk) = self.disk.as_ref() {
+                crate::fs::read_in(disk.fs().image(), entry, buf)?
+            } else {
+                if self.fs_image.is_empty() {
+                    return Err(ERR_NOENT);
+                }
+                crate::fs::read_in(&self.fs_image, entry, buf)?
+            };
+            self.fds[slot] = Some(entry);
+            Ok(n)
+        }
+
+        fn fs_write(&mut self, fd: u64, buf: &[u8]) -> Result<usize, i64> {
+            let slot = match fd.checked_sub(rustos_scheduler::FIRST_FD) {
+                Some(s) if (s as usize) < rustos_scheduler::MAX_OPEN_FILES => s as usize,
+                _ => return Err(ERR_BADF),
+            };
+            let Some(entry) = self.fds[slot] else {
+                return Err(ERR_BADF);
+            };
+            // No disk mounted is -EBADF — a ramdisk fd, or any fd
+            // on a ramdisk-only boot (Batch 15).
+            let Some(disk) = self.disk.as_mut() else {
+                return Err(ERR_BADF);
+            };
+            let (n, entry) = crate::fs::write_to_disk(disk, entry, buf)?;
+            self.fds[slot] = Some(entry);
+            Ok(n)
+        }
+
+        fn fs_close(&mut self, fd: u64) -> Result<(), i64> {
+            let slot = fd.checked_sub(rustos_scheduler::FIRST_FD).unwrap_or(u64::MAX) as usize;
+            if slot >= rustos_scheduler::MAX_OPEN_FILES || self.fds[slot].is_none() {
+                return Err(ERR_BADF);
+            }
+            self.fds[slot] = None;
+            Ok(())
+        }
     }
 
     #[test]
@@ -1132,6 +1523,8 @@ mod tests {
         assert_eq!(SYS_MSG_SEND, 1001);
         assert_eq!(SYS_MSG_RECV, 1002);
         assert_eq!(SYS_MSG_TRY_RECV, 1003);
+        // Phase 7 (RISC-V port): ping takes the next slot.
+        assert_eq!(SYS_PING, 1004);
         assert_eq!(FD_STDIN, 0);
         assert_eq!(FD_STDOUT, 1);
         assert_eq!(FD_STDERR, 2);
@@ -1140,12 +1533,19 @@ mod tests {
         assert_eq!(SYS_WRITE, rustos_process::syscall::SYS_WRITE);
         assert_eq!(SYS_EXIT, rustos_process::syscall::SYS_EXIT);
         // Errnos are the negative values the kernel returns.
+        assert_eq!(ERR_NOENT, -2);
         assert_eq!(ERR_SRCH, -3);
         assert_eq!(ERR_BADF, -9);
         assert_eq!(ERR_AGAIN, -11);
         assert_eq!(ERR_INVAL, -22);
+        assert_eq!(ERR_NOTDIR, -20);
+        assert_eq!(ERR_ISDIR, -21);
+        assert_eq!(ERR_MFILE, -24);
         assert_eq!(ERR_NOSYS, -38);
         assert_eq!(ERR_FAULT, -14);
+        assert_eq!(ERR_IO, -5);
+        assert_eq!(ERR_TIMEDOUT, -110);
+        assert_eq!(ERR_HOSTUNREACH, -113);
     }
 
     #[test]
@@ -1173,7 +1573,20 @@ mod tests {
         }
         assert!(lookup(DISPATCH_TABLE, 4).is_none());
         assert!(lookup(DISPATCH_TABLE, 999).is_none());
-        assert!(lookup(DISPATCH_TABLE, 1004).is_none());
+        assert!(lookup(DISPATCH_TABLE, 1005).is_none());
+    }
+
+    #[test]
+    fn dispatch_ping_reports_no_network_on_the_default_devices() {
+        // The host fake devices do not override `ping`, so the
+        // trait default answers -ENOSYS — the x86 kernel's
+        // behaviour too (it has no net device).
+        let mut dev = TestDevices::new(2);
+        let target = u32::from_be_bytes([10, 0, 2, 2]) as u64;
+        assert_eq!(
+            dispatch(SYS_PING, target, 0, 0, &mut dev),
+            SyscallOutcome::Returned(ERR_NOSYS)
+        );
     }
 
     #[test]
@@ -1423,6 +1836,275 @@ mod tests {
         );
     }
 
+    /// A ramdisk image for the file-syscall tests, built by the
+    /// real `rustos-fs` builder: two files, one nested.
+    fn seed_image() -> Vec<u8> {
+        let mut fs = rustos_fs::Filesystem::create_mb(1).unwrap();
+        fs.write_file("/hello.txt", b"Hello from RustOS!\n").unwrap();
+        fs.write_file("/etc/motd", b"Welcome to RustOS.\n").unwrap();
+        fs.into_image()
+    }
+
+    /// `open` a NUL-terminated path through the dispatcher.
+    fn dispatch_open(dev: &mut TestDevices, path: &[u8], flags: u64) -> SyscallOutcome {
+        dispatch(SYS_OPEN, path.as_ptr() as u64, flags, 0, dev)
+    }
+
+    #[test]
+    fn dispatch_open_read_close_roundtrip_through_real_fs() {
+        // The full file lifecycle through the REAL dispatcher and
+        // the REAL fs functions: open hands out fd 3, reads stream
+        // in chunks and hit EOF, close frees the slot, and every
+        // use after close is -EBADF.
+        let mut dev = TestDevices::new(3).with_fs_image(seed_image());
+        let path = b"/hello.txt\0";
+        assert_eq!(
+            dispatch_open(&mut dev, path, 0),
+            SyscallOutcome::Returned(3)
+        );
+        let mut buf = [0u8; 8];
+        assert_eq!(
+            dispatch(SYS_READ, 3, buf.as_mut_ptr() as u64, buf.len() as u64, &mut dev),
+            SyscallOutcome::Returned(8)
+        );
+        assert_eq!(&buf, b"Hello fr");
+        assert_eq!(
+            dispatch(SYS_READ, 3, buf.as_mut_ptr() as u64, buf.len() as u64, &mut dev),
+            SyscallOutcome::Returned(8)
+        );
+        assert_eq!(&buf, b"om RustO");
+        assert_eq!(
+            dispatch(SYS_READ, 3, buf.as_mut_ptr() as u64, buf.len() as u64, &mut dev),
+            SyscallOutcome::Returned(3)
+        );
+        assert_eq!(&buf[..3], b"S!\n");
+        assert_eq!(
+            dispatch(SYS_READ, 3, buf.as_mut_ptr() as u64, buf.len() as u64, &mut dev),
+            SyscallOutcome::Returned(0)
+        );
+        assert_eq!(
+            dispatch(SYS_CLOSE, 3, 0, 0, &mut dev),
+            SyscallOutcome::Returned(0)
+        );
+        // After close: read and close are both -EBADF, and the
+        // slot is free again — the next open reuses fd 3.
+        assert_eq!(
+            dispatch(SYS_READ, 3, buf.as_mut_ptr() as u64, buf.len() as u64, &mut dev),
+            SyscallOutcome::Returned(ERR_BADF)
+        );
+        assert_eq!(
+            dispatch(SYS_CLOSE, 3, 0, 0, &mut dev),
+            SyscallOutcome::Returned(ERR_BADF)
+        );
+        assert_eq!(
+            dispatch_open(&mut dev, path, 0),
+            SyscallOutcome::Returned(3)
+        );
+        // Stdio is never closable; an unopened fd is not either.
+        assert_eq!(
+            dispatch(SYS_CLOSE, 0, 0, 0, &mut dev),
+            SyscallOutcome::Returned(ERR_BADF)
+        );
+        assert_eq!(
+            dispatch(SYS_CLOSE, 2, 0, 0, &mut dev),
+            SyscallOutcome::Returned(ERR_BADF)
+        );
+        assert_eq!(
+            dispatch(SYS_CLOSE, 9, 0, 0, &mut dev),
+            SyscallOutcome::Returned(ERR_BADF)
+        );
+    }
+
+    #[test]
+    fn dispatch_open_errors_match_the_fs() {
+        // No ramdisk installed: every open is -ENOENT.
+        let mut dev = TestDevices::new(3);
+        assert_eq!(
+            dispatch_open(&mut dev, b"/hello.txt\0", 0),
+            SyscallOutcome::Returned(ERR_NOENT)
+        );
+        let mut dev = TestDevices::new(3).with_fs_image(seed_image());
+        assert_eq!(
+            dispatch_open(&mut dev, b"/nope.txt\0", 0),
+            SyscallOutcome::Returned(ERR_NOENT)
+        );
+        // A directory without O_DIRECTORY is -EISDIR; a file with
+        // it is -ENOTDIR; write access is -EINVAL on a read-only fs.
+        assert_eq!(
+            dispatch_open(&mut dev, b"/etc\0", 0),
+            SyscallOutcome::Returned(ERR_ISDIR)
+        );
+        assert_eq!(
+            dispatch_open(&mut dev, b"/hello.txt\0", O_DIRECTORY as u64),
+            SyscallOutcome::Returned(ERR_NOTDIR)
+        );
+        assert_eq!(
+            dispatch_open(&mut dev, b"/hello.txt\0", 1),
+            SyscallOutcome::Returned(ERR_INVAL)
+        );
+        // A null path pointer is -EFAULT, not a host segfault.
+        assert_eq!(
+            dispatch(SYS_OPEN, 0, 0, 0, &mut dev),
+            SyscallOutcome::Returned(ERR_FAULT)
+        );
+    }
+
+    #[test]
+    fn dispatch_dir_read_lists_entries_one_line_per_call() {
+        let mut dev = TestDevices::new(3).with_fs_image(seed_image());
+        assert_eq!(
+            dispatch_open(&mut dev, b"/etc\0", O_DIRECTORY as u64),
+            SyscallOutcome::Returned(3)
+        );
+        let mut buf = [0u8; 64];
+        assert_eq!(
+            dispatch(SYS_READ, 3, buf.as_mut_ptr() as u64, buf.len() as u64, &mut dev),
+            SyscallOutcome::Returned(5)
+        );
+        assert_eq!(&buf[..5], b"motd\n");
+        assert_eq!(
+            dispatch(SYS_READ, 3, buf.as_mut_ptr() as u64, buf.len() as u64, &mut dev),
+            SyscallOutcome::Returned(0)
+        );
+        // The root lists files bare and directories with a `/`.
+        assert_eq!(
+            dispatch_open(&mut dev, b"/\0", O_DIRECTORY as u64),
+            SyscallOutcome::Returned(4)
+        );
+        assert_eq!(
+            dispatch(SYS_READ, 4, buf.as_mut_ptr() as u64, buf.len() as u64, &mut dev),
+            SyscallOutcome::Returned(10)
+        );
+        assert_eq!(&buf[..10], b"hello.txt\n");
+        assert_eq!(
+            dispatch(SYS_READ, 4, buf.as_mut_ptr() as u64, buf.len() as u64, &mut dev),
+            SyscallOutcome::Returned(5)
+        );
+        assert_eq!(&buf[..5], b"etc/\n");
+        assert_eq!(
+            dispatch(SYS_READ, 4, buf.as_mut_ptr() as u64, buf.len() as u64, &mut dev),
+            SyscallOutcome::Returned(0)
+        );
+        // A buffer too small for one line is -EINVAL and the
+        // entry stays queued for a bigger buffer.
+        assert_eq!(
+            dispatch_open(&mut dev, b"/\0", O_DIRECTORY as u64),
+            SyscallOutcome::Returned(5)
+        );
+        let mut tiny = [0u8; 4];
+        assert_eq!(
+            dispatch(SYS_READ, 5, tiny.as_mut_ptr() as u64, tiny.len() as u64, &mut dev),
+            SyscallOutcome::Returned(ERR_INVAL)
+        );
+        assert_eq!(
+            dispatch(SYS_READ, 5, buf.as_mut_ptr() as u64, buf.len() as u64, &mut dev),
+            SyscallOutcome::Returned(10)
+        );
+        assert_eq!(&buf[..10], b"hello.txt\n");
+    }
+
+    #[test]
+    fn dispatch_open_fills_the_fd_table_then_emfile() {
+        let mut dev = TestDevices::new(3).with_fs_image(seed_image());
+        let path = b"/hello.txt\0";
+        for expect in 3..3 + rustos_scheduler::MAX_OPEN_FILES as u64 {
+            assert_eq!(
+                dispatch_open(&mut dev, path, 0),
+                SyscallOutcome::Returned(expect as i64)
+            );
+        }
+        // The 17th open is -EMFILE, and closing one slot makes
+        // room for exactly one more open (the lowest free fd).
+        assert_eq!(
+            dispatch_open(&mut dev, path, 0),
+            SyscallOutcome::Returned(ERR_MFILE)
+        );
+        assert_eq!(
+            dispatch(SYS_CLOSE, 3, 0, 0, &mut dev),
+            SyscallOutcome::Returned(0)
+        );
+        assert_eq!(
+            dispatch_open(&mut dev, path, 0),
+            SyscallOutcome::Returned(3)
+        );
+        assert_eq!(
+            dispatch_open(&mut dev, path, 0),
+            SyscallOutcome::Returned(ERR_MFILE)
+        );
+    }
+
+    #[test]
+    fn dispatch_write_to_a_file_fd_is_ebadf() {
+        // Batch 15: no disk mounted, so a write to an open file
+        // fd is -EBADF — the ramdisk is read-only, and the disk
+        // is what makes a file writable.
+        let mut dev = TestDevices::new(3).with_fs_image(seed_image());
+        assert_eq!(
+            dispatch_open(&mut dev, b"/hello.txt\0", 0),
+            SyscallOutcome::Returned(3)
+        );
+        let msg = b"hi";
+        assert_eq!(
+            dispatch(SYS_WRITE, 3, msg.as_ptr() as u64, msg.len() as u64, &mut dev),
+            SyscallOutcome::Returned(ERR_BADF)
+        );
+    }
+
+    /// The Batch 15 disk seed: an 8 MiB partition image, the same
+    /// five files `rustos-build` writes into `rustfs.img`.
+    fn seed_disk_image() -> Vec<u8> {
+        let mut fs = rustos_fs::Filesystem::create_mb(8).unwrap();
+        fs.write_file("/hello.txt", b"Hello from RustOS!\n").unwrap();
+        fs.write_file(
+            "/disk.txt",
+            b"This file lives on the disk partition.\nWrites here persist across reboots.\n",
+        )
+        .unwrap();
+        fs.into_image()
+    }
+
+    #[test]
+    fn dispatch_write_to_a_disk_file_roundtrips() {
+        // Batch 15: the full write lifecycle through the REAL
+        // dispatcher — create, write, close, re-open, read back
+        // — over the fake's mounted disk fs.
+        let mut dev = TestDevices::new(3).with_disk(seed_disk_image());
+        let path = b"/note.txt\0";
+        assert_eq!(
+            dispatch_open(&mut dev, path, (O_WRONLY | O_CREAT | O_TRUNC) as u64),
+            SyscallOutcome::Returned(3)
+        );
+        let msg = b"hello rustos";
+        assert_eq!(
+            dispatch(SYS_WRITE, 3, msg.as_ptr() as u64, msg.len() as u64, &mut dev),
+            SyscallOutcome::Returned(12)
+        );
+        assert_eq!(
+            dispatch(SYS_CLOSE, 3, 0, 0, &mut dev),
+            SyscallOutcome::Returned(0)
+        );
+        // Re-open read-only and read the bytes back.
+        assert_eq!(
+            dispatch_open(&mut dev, path, 0),
+            SyscallOutcome::Returned(3)
+        );
+        let mut buf = [0u8; 32];
+        assert_eq!(
+            dispatch(SYS_READ, 3, buf.as_mut_ptr() as u64, buf.len() as u64, &mut dev),
+            SyscallOutcome::Returned(12)
+        );
+        assert_eq!(&buf[..12], b"hello rustos");
+        // A write to a directory fd is -EISDIR.
+        assert_eq!(
+            dispatch_open(&mut dev, b"/\0", O_DIRECTORY as u64),
+            SyscallOutcome::Returned(4)
+        );
+        assert_eq!(
+            dispatch(SYS_WRITE, 4, msg.as_ptr() as u64, msg.len() as u64, &mut dev),
+            SyscallOutcome::Returned(ERR_ISDIR)
+        );
+    }
+
     #[test]
     fn dispatch_getpid_yield_and_exit() {
         let mut dev = TestDevices::new(0);
@@ -1578,9 +2260,10 @@ mod tests {
     #[test]
     fn dispatch_unimplemented_and_unknown_are_enosys_never_fake_success() {
         let mut dev = TestDevices::new(0);
-        // spawn left this list in Batch 13 — it is implemented
-        // now (see spawn_dispatch_* below).
-        for n in [SYS_OPEN, SYS_CLOSE, SYS_WAIT, 4, 999] {
+        // `open` and `close` left this list in Batch 14 — they are
+        // implemented now (see dispatch_open_* above). `wait` is
+        // still unimplemented, and unknown numbers are -ENOSYS.
+        for n in [SYS_WAIT, 4, 999] {
             assert_eq!(
                 dispatch(n, 0, 0, 0, &mut dev),
                 SyscallOutcome::Returned(ERR_NOSYS),
@@ -1683,5 +2366,87 @@ mod tests {
         );
         // Null pointer: -EFAULT.
         assert_eq!(read_user_cstr(0, 32, false), Err(ERR_FAULT));
+    }
+
+    #[test]
+    fn riscv_ecall_round_trip_through_the_shared_dispatcher() {
+        // Phase 3 of the RISC-V port, end to end over the host:
+        // exactly what `trap::handle_ecall` does — read the number
+        // from `a7` and the args from `a0`–`a2` through the HAL
+        // `TrapFrame` trait, run the shared dispatcher, write the
+        // return value back into `a0` — driven here with the
+        // `TestDevices` mock, so the riscv entry's contract is
+        // tested even though the entry itself only compiles for
+        // riscv64. The frame comes from the host-test alias
+        // (`crate::arch::riscv64_frame`), the same file the kernel
+        // runs. Three syscalls, the three shapes hello makes on
+        // its first boot: `write` (returns the byte count),
+        // `getpid` (returns the pid), `exit` (returns `Exited`,
+        // never a value — the entry terminates the task instead).
+        use crate::arch::riscv64_frame::{dispatch_trap, RiscvTrapFrame, TrapOutcome};
+        use rustos_hal::TrapFrame;
+
+        let msg = b"hello from userspace (pid 3)\n";
+        let mut dev = TestDevices::new_user(3);
+        let ptr = msg.as_ptr() as u64;
+        crate::userspace::register_user_region(ptr, ptr + msg.len() as u64);
+
+        // write(1, buf, len): a7 = 1, a0 = fd 1, a1 = buf, a2 = len.
+        let mut frame = RiscvTrapFrame::new();
+        frame.sepc = 0x8100_1000;
+        frame.regs[17] = SYS_WRITE as usize; // a7
+        frame.regs[10] = FD_STDOUT as usize; // a0
+        frame.regs[11] = ptr as usize; // a1
+        frame.regs[12] = msg.len(); // a2
+        assert_eq!(dispatch_trap(&mut frame, 8), TrapOutcome::Ecall);
+        assert_eq!(frame.sepc, 0x8100_1004, "sepc advances past the ecall");
+        let ret = match dispatch(
+            frame.syscall_number() as u64,
+            frame.syscall_arg(0) as u64,
+            frame.syscall_arg(1) as u64,
+            frame.syscall_arg(2) as u64,
+            &mut dev,
+        ) {
+            SyscallOutcome::Returned(ret) => ret,
+            other => panic!("write must return a value, got {:?}", other),
+        };
+        frame.set_syscall_return(ret as usize);
+        assert_eq!(frame.regs[10], msg.len(), "a0 carries the byte count");
+        assert_eq!(dev.stdout, msg);
+
+        // getpid: a7 = 39, no args — returns pid 3 in a0.
+        let mut frame = RiscvTrapFrame::new();
+        frame.sepc = 0x8100_2000;
+        frame.regs[17] = SYS_GETPID as usize;
+        assert_eq!(dispatch_trap(&mut frame, 8), TrapOutcome::Ecall);
+        let ret = match dispatch(
+            frame.syscall_number() as u64,
+            frame.syscall_arg(0) as u64,
+            frame.syscall_arg(1) as u64,
+            frame.syscall_arg(2) as u64,
+            &mut dev,
+        ) {
+            SyscallOutcome::Returned(ret) => ret,
+            other => panic!("getpid must return a value, got {:?}", other),
+        };
+        frame.set_syscall_return(ret as usize);
+        assert_eq!(frame.regs[10], 3);
+
+        // exit(0): a7 = 60, a0 = 0 — Exited, never a return value.
+        let mut frame = RiscvTrapFrame::new();
+        frame.sepc = 0x8100_3000;
+        frame.regs[17] = SYS_EXIT as usize;
+        frame.regs[10] = 0;
+        assert_eq!(dispatch_trap(&mut frame, 8), TrapOutcome::Ecall);
+        assert_eq!(
+            dispatch(
+                frame.syscall_number() as u64,
+                frame.syscall_arg(0) as u64,
+                frame.syscall_arg(1) as u64,
+                frame.syscall_arg(2) as u64,
+                &mut dev,
+            ),
+            SyscallOutcome::Exited(0)
+        );
     }
 }

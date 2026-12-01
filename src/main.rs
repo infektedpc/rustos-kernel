@@ -1,25 +1,51 @@
 //! `rustos-kernel` binary: the freestanding kernel entry point.
 //!
-//! Thin shell over the `rustos_kernel` library: it receives `BootInfo`
-//! from the bootloader, initialises GDT/IDT, paging, and the heap, then
-//! proves the heap and the breakpoint exception work before halting.
+//! Two entries, one file, selected by `#[cfg(target_arch)]`:
+//!
+//! * **x86_64** — the code as it boots today: it receives `BootInfo`
+//!   from the bootloader, initialises GDT/IDT, paging, and the heap,
+//!   then proves the heap and the breakpoint exception work before
+//!   halting.
+//! * **riscv64** — Phase 1 of the RISC-V port: `_start` under
+//!   OpenSBI (`a0` = hart id / `a1` = DTB pointer), in
+//!   `src/riscv_entry.rs` (the assembly must live in the binary
+//!   crate — see that file for why), calling the library's
+//!   `arch::riscv64::start::riscv_kernel_main`.
 //!
 //! Build with `cargo build` (the `.cargo/config.toml` in this repo
 //! already selects the `x86_64-unknown-none` target, and
-//! `rust-toolchain.toml` selects nightly).
+//! `rust-toolchain.toml` selects nightly). The riscv64 kernel builds
+//! with `cargo build --target riscv64gc-unknown-none-elf` (its
+//! linker script is `linker-riscv64.ld`, via the target's rustflags
+//! in `.cargo/config.toml`).
 
 #![no_std]
 #![no_main]
 
+#[cfg(target_arch = "x86_64")]
 extern crate alloc;
 
+#[cfg(target_arch = "x86_64")]
 use alloc::{boxed::Box, rc::Rc, vec};
+#[cfg(target_arch = "x86_64")]
 use bootloader_api::config::Mapping;
+#[cfg(target_arch = "x86_64")]
 use bootloader_api::{entry_point, BootInfo, BootloaderConfig};
 use core::panic::PanicInfo;
+#[cfg(target_arch = "x86_64")]
 use rustos_kernel::memory::BootInfoFrameAllocator;
+#[cfg(target_arch = "x86_64")]
 use rustos_kernel::{gdt, interrupts, memory, print, println, serial_println, vga, hlt_loop};
+#[cfg(target_arch = "x86_64")]
 use x86_64::VirtAddr;
+
+/// The riscv64 entry (`_start` under OpenSBI): the assembly lives
+/// in the binary crate so the linker definitely pulls it in (see
+/// `src/riscv_entry.rs`); the Rust side is the library's
+/// `arch::riscv64::start::riscv_kernel_main`.
+#[cfg(target_arch = "riscv64")]
+#[path = "riscv_entry.rs"]
+mod riscv_entry;
 
 /// Bootloader configuration for this kernel.
 ///
@@ -27,14 +53,17 @@ use x86_64::VirtAddr;
 /// would leave `BootInfo::physical_memory_offset` as `None` and make
 /// `memory::init` impossible. Request a dynamic physical-memory mapping
 /// here so the kernel can walk its own page tables.
+#[cfg(target_arch = "x86_64")]
 pub static BOOTLOADER_CONFIG: BootloaderConfig = {
     let mut config = BootloaderConfig::new_default();
     config.mappings.physical_memory = Some(Mapping::Dynamic);
     config
 };
 
+#[cfg(target_arch = "x86_64")]
 entry_point!(kernel_main, config = &BOOTLOADER_CONFIG);
 
+#[cfg(target_arch = "x86_64")]
 fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
     // Serial first: port I/O cannot fault, so this is safe before the
     // IDT is up — and it proves the kernel started even if everything
@@ -91,6 +120,90 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
     println!("RustOS kernel: booting");
 
     memory::init_heap(&mut mapper, &mut frame_allocator).expect("heap initialization failed");
+
+    // Ramdisk root fs (Batch 14): the bootloader loads a file
+    // named `ramdisk` from the ESP and reports its address/length
+    // in BootInfo. Copy it into kernel-owned heap (1 MiB) and
+    // install it as the read-only root fs — `open` / `read` /
+    // `close` serve from this copy from here on. The copy happens
+    // before any task runs, so no syscall can observe a half
+    // installed fs. No `ramdisk` file on the ESP is not an error:
+    // the kernel boots without a fs and `open` answers -ENOENT.
+    match boot_info.ramdisk_addr.into_option() {
+        Some(addr) => {
+            let len = boot_info.ramdisk_len as usize;
+            let src = unsafe { core::slice::from_raw_parts(addr as *const u8, len) };
+            match rustos_kernel::fs::install_ramdisk(src) {
+                Ok(files) => {
+                    serial_println!(
+                        "fs: ramdisk {} bytes, rustfs, {} files",
+                        len, files
+                    );
+                    println!("fs: ramdisk {} bytes, rustfs, {} files", len, files);
+                }
+                Err(e) => {
+                    serial_println!(
+                        "fs: ramdisk present ({} bytes) but unreadable ({:?}); booting without a fs",
+                        len, e
+                    );
+                    println!(
+                        "fs: ramdisk present but unreadable ({:?}); booting without a fs",
+                        e
+                    );
+                }
+            }
+        }
+        None => {
+            serial_println!("fs: no ramdisk");
+            println!("fs: no ramdisk");
+        }
+    }
+
+    // Disk root fs (Batch 15): find the SATA controller over
+    // PCI, bring up its AHCI port, and mount the RUSTFS
+    // partition as the writable root fs (see
+    // `rustos_kernel::disk::mount_disk`). The ramdisk above stays
+    // installed either way: a boot with no controller, no device,
+    // or no RUSTFS partition is not an error — the kernel boots
+    // with the ramdisk as root fs, `write` answers -EBADF, and
+    // the line below says why. Runs before any task exists, so
+    // no syscall can observe a half-mounted disk. Needs the heap
+    // (the 8 MiB partition image is cached in it), the mapper
+    // (the ABAR page), and the frame allocator (the DMA frames)
+    // — all live here, before the spawn context moves the
+    // allocator into statics.
+    match rustos_kernel::disk::mount_disk(
+        &mut mapper,
+        &mut frame_allocator,
+        phys_mem_offset.as_u64(),
+    ) {
+        Ok(mount) => {
+            serial_println!(
+                "fs: disk {} sectors, rustfs, {} files, partition LBA {}, port {}",
+                mount.sectors,
+                mount.files,
+                mount.first_lba,
+                mount.port
+            );
+            println!(
+                "fs: disk {} sectors, rustfs, {} files, partition LBA {}, port {}",
+                mount.sectors,
+                mount.files,
+                mount.first_lba,
+                mount.port
+            );
+        }
+        Err(e) => {
+            serial_println!(
+                "fs: no disk mounted ({:?}); ramdisk is the root fs (writes will be -EBADF)",
+                e
+            );
+            println!(
+                "fs: no disk mounted ({:?}); ramdisk is the root fs (writes will be -EBADF)",
+                e
+            );
+        }
+    }
 
     // Framebuffer console (Batch 10): the bootloader hands us a GOP
     // framebuffer (1280x800 Bgr on QEMU); render the kernel console
@@ -160,6 +273,11 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
     // IRQ handler.
     interrupts::init_tasks();
 
+    // Prove the ramdisk fs works through the real dispatcher
+    // (Batch 14): open/read/close of the seed file, as pid 0.
+    // The idle task exists now, so the fd table has an owner.
+    rustos_kernel::syscall::fs_self_test();
+
     // Load init (Batch 13) — the first and only userspace program
     // the kernel loads directly. Init then spawns the shell and
     // hello through the `spawn` syscall (sh first, so the shell
@@ -216,6 +334,7 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
 /// printing the loaded/created lines (serial + VGA) or a loud
 /// warning when the program was not built before the kernel.
 /// Returns the new task's pid, or `None` when nothing loaded.
+#[cfg(target_arch = "x86_64")]
 fn load_userspace_program(
     mapper: &mut x86_64::structures::paging::OffsetPageTable<'static>,
     frame_allocator: &mut BootInfoFrameAllocator,
@@ -270,6 +389,7 @@ fn load_userspace_program(
 /// nothing from here anymore: the timer IRQ switches tasks itself
 /// (see interrupts::handle_timer_irq), so this loop is just the idle
 /// task's body — it runs whenever no other task is Ready.
+#[cfg(target_arch = "x86_64")]
 fn idle_loop() -> ! {
     println!("RustOS kernel ready. Timer + keyboard interrupts live; type something.");
     serial_println!("RustOS kernel ready. Timer + keyboard interrupts live; type something.");
@@ -326,6 +446,7 @@ fn idle_loop() -> ! {
 /// A no-op when the console is uninitialised. Called once right
 /// after the ready line and once at the first uptime tick (~5 s in,
 /// by which time hello and the shell prompt have rendered).
+#[cfg(target_arch = "x86_64")]
 fn log_fb_stats(tag: &str) {
     let _irq = interrupts::IrqGuard::hold();
     if let Some(s) = rustos_kernel::fbcon::stats() {
@@ -341,9 +462,27 @@ fn log_fb_stats(tag: &str) {
 /// The VGA print is a no-op while the text buffer is unmapped (see
 /// `vga::VGA_AVAILABLE`), so a panic before VGA is mapped still
 /// reaches the serial log instead of faulting again.
+#[cfg(target_arch = "x86_64")]
 #[panic_handler]
 fn panic(info: &PanicInfo) -> ! {
     println!("{}", info);
     serial_println!("{}", info);
     hlt_loop();
+}
+
+/// Panic handler (riscv64): report on the SBI console, then halt.
+/// (Panic = abort is set in Cargo.toml, so no unwinding is involved.)
+/// The console write never fails (a byte either goes out over DBCN
+/// or UART MMIO, or is dropped), so a panic before the DTB parse
+/// still reaches the serial log instead of faulting again.
+#[cfg(target_arch = "riscv64")]
+#[panic_handler]
+fn panic(info: &PanicInfo) -> ! {
+    use core::fmt::Write;
+    let _ = writeln!(
+        rustos_kernel::arch::riscv64::console::Console,
+        "{}",
+        info
+    );
+    rustos_kernel::hlt_loop();
 }

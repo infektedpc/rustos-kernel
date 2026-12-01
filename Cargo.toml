@@ -2,7 +2,7 @@
 name = "rustos-kernel"
 version = "0.1.0"
 edition = "2021"
-description = "RustOS kernel: no_std x86-64 kernel using bootloader_api 0.11 — VGA + serial output, GDT, IDT, heap."
+description = "RustOS kernel: no_std kernel — x86_64 backend (bootloader_api 0.11, VGA + serial, GDT, IDT, heap) with a riscv64 backend (Phase 1 of the RISC-V port: OpenSBI `_start`, SBI DBCN console, DTB parse, kernel at 0x80200000)."
 license = "MIT OR Apache-2.0"
 
 [lib]
@@ -17,6 +17,25 @@ path = "src/main.rs"
 test = false
 
 [dependencies]
+# The hardware-abstraction layer (Phase 0 of the RISC-V port): the
+# trait surface the shared kernel logic calls into. Core-only, so it
+# compiles for every target the kernel does.
+rustos-hal = { path = "../rustos-hal" }
+# The Ethernet/ARP/IPv4/ICMP stack (Phase 7 of the RISC-V port):
+# the riscv64 net driver (`src/arch/riscv64/net.rs`) runs on it,
+# and the host-test twin (`src/arch/riscv64_net`, see
+# `src/arch/mod.rs`) needs it on the host too — so it lives here,
+# not in the riscv64-only section. The x86_64 kernel never calls
+# into it (its `ping` answers -ENOSYS by default). Core-only
+# (`no_std` outside tests), so it compiles for every target.
+rustos-net = { path = "../rustos-net" }
+# x86_64-only dependencies: the bootloader handoff, the x86_64
+# register/page-table types, and the port-I/O 16550 driver. They are
+# target-gated so `cargo check --target riscv64gc-unknown-none-elf`
+# does not pull the x86 world in with them — the riscv64 backend
+# (src/arch/riscv64) uses OpenSBI + the DTB instead of a bootloader,
+# Sv39 instead of the x86 page tables, and MMIO instead of ports.
+[target.'cfg(target_arch = "x86_64")'.dependencies]
 # Kernel-side half of bootloader 0.11: entry_point! + BootInfo.
 # (The host-side half, `bootloader`, lives in rustos-bootloader.)
 bootloader_api = "0.11"
@@ -24,9 +43,9 @@ bootloader_api = "0.11"
 # `extern "x86-interrupt"` ABI used by the IDT handlers. This crate
 # therefore requires a nightly toolchain (see rust-toolchain.toml).
 x86_64 = "0.15"
+uart_16550 = "0.4"
 linked_list_allocator = "0.10"
 spin = "0.10"
-uart_16550 = "0.4"
 # Sibling crates (path deps): the interrupt controllers + handlers
 # and the scheduler the timer IRQ drives.
 rustos-interrupts = { path = "../rustos-interrupts" }
@@ -52,9 +71,64 @@ rustos-libc = { path = "../rustos-libc" }
 # console output through (see src/fbcon.rs).
 rustos-fb = { path = "../rustos-fb" }
 rustos-tty = { path = "../rustos-tty" }
+# The read-only root filesystem (Batch 14): the kernel reads the
+# bootloader ramdisk through rustfs's core-only reader (see
+# src/fs.rs). `no_std` keeps the std-only host parts (file I/O,
+# the `std::error::Error` impl) out of the kernel build.
+rustos-fs = { path = "../rustos-fs", features = ["no_std"] }
+# The writable disk filesystem (Batch 15): AHCI + GPT partition
+# parsing + the sector-device trait the kernel's disk driver
+# implements (see src/disk.rs), and the PCI enumeration the
+# driver finds the SATA controller with (see src/disk.rs).
+rustos-storage = { path = "../rustos-storage" }
+rustos-nic = { path = "../rustos-nic" }
 # `spin_no_std` is required: without it lazy_static needs `std`, which
 # does not exist for x86_64-unknown-none.
 lazy_static = { version = "1.5", features = ["spin_no_std"] }
+
+[target.'cfg(target_arch = "riscv64")'.dependencies]
+# Phase 2 of the RISC-V port: the scheduler (the riscv `Context` /
+# `switch()` / `enter()`), the Sv39 page-table walker, the heap
+# allocator, and the spin mutex the trap handler's scheduler lock
+# uses. The x86_64 section above keeps its own copies of the shared
+# ones (`linked_list_allocator`, `spin`, `rustos-scheduler`) — one
+# section per target, so neither target pulls the other's world in.
+linked_list_allocator = "0.10"
+spin = "0.10"
+# `spin_no_std` is required: without it lazy_static needs `std`, which
+# does not exist for riscv64gc-unknown-none-elf (same as x86_64).
+lazy_static = { version = "1.5", features = ["spin_no_std"] }
+rustos-scheduler = { path = "../rustos-scheduler" }
+rustos-memory = { path = "../rustos-memory" }
+# Phase 3 of the RISC-V port: the shared syscall dispatcher and
+# the IPC mailboxes are ungated for riscv64 now (`src/syscall.rs`,
+# `src/ipc.rs`), so the riscv backend needs the same ABI crates
+# the x86 backend already has — the syscall numbers/errnos
+# (`rustos-syscall`), the mailbox model (`rustos-ipc`), the ELF
+# parser the userspace loader uses (`rustos-process`), and the
+# `StartInfo` handshake (`rustos-libc`).
+rustos-syscall = { path = "../rustos-syscall" }
+rustos-ipc = { path = "../rustos-ipc" }
+rustos-process = { path = "../rustos-process" }
+rustos-libc = { path = "../rustos-libc" }
+# Phase 5 of the RISC-V port: the writable disk filesystem — the
+# RUSTFS reader (`rustos-fs`, same as x86 Batch 14) and the
+# VirtIO-blk driver over virtio-mmio (`rustos-storage`, the
+# transport the kernel's riscv disk driver uses — see
+# `src/arch/riscv64/disk.rs`).
+rustos-fs = { path = "../rustos-fs", features = ["no_std"] }
+rustos-storage = { path = "../rustos-storage" }
+# Phase 6 of the RISC-V port: the display — the framebuffer
+# console (Batch 10's pixel drawing + terminal layer, reused
+# unchanged — see `src/arch/riscv64/gpu.rs`) over the VirtIO-gpu
+# driver's guest framebuffer.
+rustos-fb = { path = "../rustos-fb" }
+rustos-tty = { path = "../rustos-tty" }
+
+[dev-dependencies]
+# Host tests build a real GPT + RUSTFS disk and drive the
+# kernel's own GPT/rustfs parse over it (see src/disk.rs).
+rustos-image = { path = "../rustos-image" }
 
 [profile.dev]
 panic = "abort"

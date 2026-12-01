@@ -33,6 +33,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "413d67b29ef1021b4d60f4aa1e925ca031751e213832b4b1d588fae623c05c60"
 
 [[package]]
+name = "fdt"
+version = "0.1.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "784a4df722dc6267a04af36895398f59d21d07dce47232adf31ec0ff2fa45e67"
+
+[[package]]
 name = "lazy_static"
 version = "1.5.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -73,6 +79,24 @@ name = "rustos-fb"
 version = "0.1.0"
 
 [[package]]
+name = "rustos-fs"
+version = "0.1.0"
+
+[[package]]
+name = "rustos-hal"
+version = "0.1.0"
+dependencies = [
+ "fdt",
+]
+
+[[package]]
+name = "rustos-image"
+version = "0.1.0"
+dependencies = [
+ "rustos-storage",
+]
+
+[[package]]
 name = "rustos-interrupts"
 version = "0.1.0"
 
@@ -88,11 +112,18 @@ dependencies = [
  "lazy_static",
  "linked_list_allocator",
  "rustos-fb",
+ "rustos-fs",
+ "rustos-hal",
+ "rustos-image",
  "rustos-interrupts",
  "rustos-ipc",
  "rustos-libc",
+ "rustos-memory",
+ "rustos-net",
+ "rustos-nic",
  "rustos-process",
  "rustos-scheduler",
+ "rustos-storage",
  "rustos-syscall",
  "rustos-tty",
  "spin 0.10.1",
@@ -109,6 +140,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "rustos-memory"
+version = "0.1.0"
+
+[[package]]
+name = "rustos-net"
+version = "0.1.0"
+
+[[package]]
+name = "rustos-nic"
+version = "0.1.0"
+
+[[package]]
 name = "rustos-process"
 version = "0.1.0"
 dependencies = [
@@ -117,6 +160,10 @@ dependencies = [
 
 [[package]]
 name = "rustos-scheduler"
+version = "0.1.0"
+
+[[package]]
+name = "rustos-storage"
 version = "0.1.0"
 
 [[package]]
