@@ -18,7 +18,7 @@
 //! rewritten; `lib.rs` re-exports it at the crate root so every
 //! existing `crate::interrupts::…` / `rustos_kernel::…` path keeps
 //! working. The riscv64 backend (`arch::riscv64`) boots in Phase 1
-//! (OpenSBI `_start`, SBI DBCN console, DTB parse); its traps,
+//! (OpenSBI `_start`, UART console, DTB parse); its traps,
 //! timer, PLIC, context switch, heap, and Sv39 identity map are
 //! Phase 2, its syscalls Phase 3.
 //!
@@ -144,7 +144,7 @@ macro_rules! println {
 }
 
 /// Print to serial port COM1 (0x3F8). x86_64-only: the riscv
-/// serial console (UART0 MMIO / SBI DBCN) is
+/// serial console (UART0 MMIO) is
 /// `arch::riscv64::console` with its own `riscv_print!` /
 /// `riscv_println!` macros — the shared modules that print this
 /// way are x86_64-gated alongside it.

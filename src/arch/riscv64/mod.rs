@@ -3,7 +3,8 @@
 //! What exists here: the HAL trait implementations (`RiscvCpu`,
 //! `RiscvTrapFrame`), the machine constants from the report (§2,
 //! QEMU `virt` memory map), the SBI calls (`sbi`), the serial
-//! console (`console`: SBI DBCN first, UART0 MMIO fallback), the
+//! console (`console`: UART0 MMIO — DBCN deliberately unused, see
+//! `console`), the
 //! DTB parse (`boot_hand_from_dtb` over `rustos-hal`'s `dtb`
 //! module), and the Rust entry (`start::riscv_kernel_main`). The
 //! assembly half of the entry (`_start`) lives in the binary crate
@@ -32,7 +33,7 @@ use core::sync::atomic::{AtomicUsize, Ordering};
 use rustos_hal::dtb::{parse_dtb, DtbError, DtbInfo};
 use rustos_hal::{BootHand, Cpu};
 
-/// The SBI DBCN console, the UART fallback, and the `riscv_print!`
+/// The UART console and the `riscv_print!`
 /// / `riscv_println!` macros.
 pub mod console;
 /// The riscv64 disk driver (Phase 5): VirtIO-blk over
@@ -72,7 +73,7 @@ pub mod plic;
 /// pointer an `-EFAULT` instead of an S-mode fault under a
 /// per-task table.
 pub mod regions;
-/// The SBI calls (`ecall` to OpenSBI): DBCN console, system reset, timer.
+/// The SBI calls (`ecall` to OpenSBI): system reset, timer, HSM.
 pub mod sbi;
 /// SMP (Phase 8): SBI HSM secondary-hart bring-up, one runqueue
 /// per hart, and the per-hart / shared audit.

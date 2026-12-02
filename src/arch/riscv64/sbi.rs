@@ -10,33 +10,21 @@
 //!
 //! The kernel never hand-rolls the `ecall` sequence outside this
 //! module: every firmware call goes through [`sbi_call`]. The
-//! extensions used in Phase 1 are DBCN (the debug console — the
-//! first serial output, before any driver exists) and SRST (system
-//! reset — the riscv equivalent of ACPI poweroff, in one call).
-//! Phase 2 adds TIME (`set_timer`): the timer fallback when the
-//! CPU has no Sstc. Phase 8 adds HSM (`hart_start`,
-//! `hart_get_status`): starting secondary harts.
+//! extensions used are SRST (system reset — the riscv equivalent
+//! of ACPI poweroff, in one call) and TIME (`set_timer`, Phase 2):
+//! the timer fallback when the CPU has no Sstc. Phase 8 adds HSM
+//! (`hart_start`, `hart_get_status`): starting secondary harts.
+//! DBCN (the debug console) is deliberately NOT used: OpenSBI
+//! 1.6 faults on a load from address 0 inside its DBCN write
+//! path (proven 2026-12-02 — the kernel dies on its first DBCN
+//! ecall, see `arch::riscv64::console`), so the console writes
+//! straight to UART0 MMIO instead.
 
 /// SBI error: the operation failed (generic).
 pub const ERR_FAILED: isize = -1;
 /// SBI error: the extension or function is not implemented by the
-/// firmware. The console uses this to fall back to UART MMIO.
+/// firmware.
 pub const ERR_NOT_SUPPORTED: isize = -2;
-
-/// Debug Console extension (DBCN), EID `0x4442434E` ("DBCN").
-pub const EID_DBCN: usize = 0x4442_434E;
-/// DBCN function: write one byte (`a0` = byte).
-pub const FID_CONSOLE_WRITE_BYTE: usize = 0;
-/// DBCN function: read one byte (returns the byte in `a1`, or -1
-/// when no byte is available).
-pub const FID_CONSOLE_READ_BYTE: usize = 1;
-/// DBCN function: write a buffer (`a0` = byte count, `a1` =
-/// physical base address of the buffer). Returns the number of
-/// bytes written in `a1`.
-pub const FID_CONSOLE_WRITE: usize = 2;
-/// DBCN function: read into a buffer (`a0` = byte count, `a1` =
-/// physical base address of the buffer).
-pub const FID_CONSOLE_READ: usize = 3;
 
 /// System Reset extension (SRST), EID `0x53525354` ("SRST").
 pub const EID_SRST: usize = 0x5352_5354;
@@ -123,34 +111,6 @@ pub fn sbi_call(eid: usize, fid: usize, arg0: usize, arg1: usize, arg2: usize) -
         );
     }
     (error, value)
-}
-
-/// Write one byte to the debug console. Returns the SBI error code
-/// (0 on success, [`ERR_NOT_SUPPORTED`] when the firmware has no
-/// DBCN — the console falls back to UART MMIO then).
-pub fn console_write_byte(byte: u8) -> isize {
-    sbi_call(
-        EID_DBCN,
-        FID_CONSOLE_WRITE_BYTE,
-        byte as usize,
-        0,
-        0,
-    )
-    .0
-}
-
-/// Write a buffer to the debug console. Returns `(error,
-/// bytes_written)`. The buffer address is passed as a physical
-/// address — the MMU is off when the kernel boots, so virtual and
-/// physical addresses are the same here.
-pub fn console_write(bytes: &[u8]) -> (isize, usize) {
-    sbi_call(
-        EID_DBCN,
-        FID_CONSOLE_WRITE,
-        bytes.len(),
-        bytes.as_ptr() as usize,
-        0,
-    )
 }
 
 /// Program the next timer interrupt at `deadline` (SBI TIME

@@ -40,8 +40,7 @@ use crate::syscall::{
 pub struct RiscvDevices;
 
 impl RiscvDevices {
-    /// Write `bytes` to the serial console (SBI DBCN, or UART0
-    /// MMIO after a `ERR_NOT_SUPPORTED`). No console lock exists
+    /// Write `bytes` to the serial console (UART0 MMIO). No console lock exists
     /// on riscv — the writes are lock-free — but the syscall gate
     /// runs with interrupts off (a trap clears `sstatus.SIE`), so
     /// a syscall's write cannot be preempted mid-line by a tick;

@@ -13,7 +13,7 @@
 //!
 //! What Phase 1 proved, in order: the OpenSBI entry contract
 //! (`a0` = hart id, `a1` = DTB pointer), the linker script (kernel
-//! at `0x80200000`), the SBI DBCN console, and the DTB parse.
+//! at `0x80200000`), the UART console, and the DTB parse.
 //! Phase 2 adds: the trap entry + handler, the Sstc/SBI-TIME
 //! timer, the PLIC driver, the heap, the Sv39 identity map, and
 //! the idle + two-worker scheduler — the first timer tick preempts

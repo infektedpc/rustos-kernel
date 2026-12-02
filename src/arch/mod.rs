@@ -13,7 +13,7 @@
 //!   every existing `crate::interrupts::…` / `rustos_kernel::…`
 //!   path keeps working.
 //! * `riscv64` — the RISC-V backend: Phase 1 boot (OpenSBI
-//!   `_start`, SBI DBCN console, DTB parse), Phase 2 traps
+//!   `_start`, UART console, DTB parse), Phase 2 traps
 //!   (`stvec`, the trap entry, Sstc/SBI-TIME timer, PLIC driver,
 //!   riscv context switch, heap, Sv39 identity map) and the
 //!   scheduler-driven kernel tasks. Its syscalls are Phase 3.

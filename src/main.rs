@@ -472,8 +472,8 @@ fn panic(info: &PanicInfo) -> ! {
 
 /// Panic handler (riscv64): report on the SBI console, then halt.
 /// (Panic = abort is set in Cargo.toml, so no unwinding is involved.)
-/// The console write never fails (a byte either goes out over DBCN
-/// or UART MMIO, or is dropped), so a panic before the DTB parse
+/// The console write never fails (a byte either goes out over UART
+/// MMIO or is dropped), so a panic before the DTB parse
 /// still reaches the serial log instead of faulting again.
 #[cfg(target_arch = "riscv64")]
 #[panic_handler]

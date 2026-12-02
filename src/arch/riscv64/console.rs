@@ -1,14 +1,26 @@
 //! The riscv64 serial console (Phase 1 of the RISC-V port).
 //!
-//! The first serial output, before any driver exists: SBI DBCN
-//! (`console_write_byte`, one `ecall` per byte) with UART0 MMIO as
-//! the fallback when the firmware does not implement DBCN — the
-//! first DBCN call that answers `ERR_NOT_SUPPORTED` flips a static
-//! and every byte after it goes straight to the UART's transmit
-//! holding register. OpenSBI initialises the UART for its own
-//! console, so the divisor and FIFO state are already sane by the
-//! time the kernel runs; the fallback only ever writes THR, it
-//! never reprograms the UART.
+//! UART0 MMIO only — **DBCN is deliberately not used.** The
+//! original design wrote through SBI DBCN (`console_write_byte`,
+//! one `ecall` per byte) with UART0 MMIO as the fallback when the
+//! firmware answered `ERR_NOT_SUPPORTED`. That fallback never
+//! fired, because the failure is worse than unsupported: on
+//! 2026-12-02 the trap log proved the kernel dies on its very
+//! first DBCN ecall — exactly one `supervisor_ecall` in the run,
+//! then OpenSBI itself faults on a load from address 0
+//! (`fault_load`, epc `0x8000b4fc`, tval 0, on the boot hart,
+//! immediately after the ecall). The ecall was well-formed
+//! (EID DBCN, FID 0, byte in `a0`); the fault is inside
+//! OpenSBI 1.6's DBCN write path, and no return ever happens,
+//! so no fallback can run. The UART-only diagnostic kernel
+//! (SHA `50e7e1c7…`) booted straight past it — workers
+//! scheduling on harts 0 and 3 within seconds — so the UART
+//! is the console now and DBCN stays out. OpenSBI initialises
+//! the UART for its own console, so the divisor and FIFO state
+//! are already sane by the time the kernel runs; the console
+//! only ever writes THR, it never reprograms the UART. S-mode
+//! can reach the UART: the banner's PMP regions grant S/U
+//! read/write on `0x10000000-0x10000fff`.
 //!
 //! Deliberately minimal, and deliberately NOT a `Console` trait
 //! (the HAL's Phase 0 deviation 3, re-confirmed in Phase 4):
@@ -27,13 +39,12 @@
 //! `input.rs`).
 
 use core::fmt::Write;
-use core::sync::atomic::{AtomicBool, Ordering};
 use spin::Mutex;
 
 use rustos_hal::Cpu;
 
 use super::input::RingBuffer;
-use super::{sbi, RiscvCpu, UART0_BASE};
+use super::{RiscvCpu, UART0_BASE};
 
 /// UART0 register offsets (16550, MMIO).
 const UART_THR: usize = 0; // Transmit holding register (write).
@@ -46,11 +57,6 @@ const UART_LSR_DR: u8 = 1 << 0;
 const UART_LSR_THRE: u8 = 1 << 5;
 /// IER bit 0: received-data-available interrupt enable.
 const UART_IER_RDA: u8 = 1 << 0;
-
-/// True once DBCN has answered `ERR_NOT_SUPPORTED`: all output
-/// goes to UART MMIO from then on. Set once, never cleared — the
-/// firmware does not gain extensions at runtime.
-static USE_UART: AtomicBool = AtomicBool::new(false);
 
 /// The print lock (Phase 8, SMP): one hart's `riscv_println!`
 /// must not interleave its bytes with another hart's mid-line —
@@ -67,23 +73,16 @@ static USE_UART: AtomicBool = AtomicBool::new(false);
 /// exists to invert.
 static PRINT_LOCK: Mutex<()> = Mutex::new(());
 
-/// Write one byte to the console (SBI DBCN, or UART0 MMIO after a
-/// `ERR_NOT_SUPPORTED`). Never panics, never blocks forever: the
-/// UART path spins boundedly on the THR-empty bit and gives up
-/// rather than hanging the boot on a wedged UART.
+/// Write one byte to the console (UART0 MMIO — see the module
+/// docs for why DBCN is not used). Never panics, never blocks
+/// forever: the UART path spins boundedly on the THR-empty bit
+/// and gives up rather than hanging the boot on a wedged UART.
 ///
 /// Raw (unlocked): only called with [`PRINT_LOCK`] held (from
 /// [`print`]) or from early boot before any second hart exists.
 /// Every other caller uses [`write_byte_locked`].
 pub fn write_byte(byte: u8) {
-    if USE_UART.load(Ordering::Acquire) {
-        uart_write_byte(byte);
-        return;
-    }
-    if sbi::console_write_byte(byte) == sbi::ERR_NOT_SUPPORTED {
-        USE_UART.store(true, Ordering::Release);
-        uart_write_byte(byte);
-    }
+    uart_write_byte(byte);
 }
 
 /// Write one byte straight to UART0's transmit holding register,
@@ -228,7 +227,7 @@ pub fn print(args: core::fmt::Arguments) {
 
 /// Print to the riscv64 serial console, no newline. The riscv
 /// analogue of the x86 kernel's `serial_print!` (which is VGA +
-/// COM1; this one is SBI DBCN / UART0 MMIO).
+/// COM1; this one is UART0 MMIO).
 #[macro_export]
 macro_rules! riscv_print {
     ($($arg:tt)*) => ($crate::arch::riscv64::console::print(format_args!($($arg)*)));
