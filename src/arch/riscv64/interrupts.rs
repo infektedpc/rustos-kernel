@@ -244,6 +244,17 @@ pub fn exit_current_task(code: i32) {
         // still queued are dropped, and later sends to this pid
         // report -ESRCH.
         crate::ipc::drop(current.0 as u32);
+        // The task's surfaces die with it (Desktop Phase 2): a
+        // compositor that was killed mid-frame leaves no stale
+        // surfaces behind, and a dead compositor's registration
+        // clears so init can restart it and the new pid can take
+        // over the display. Both run under the scheduler lock
+        // (the same pattern as the mailbox drop above): the
+        // surface lock is never nested under the scheduler lock
+        // anywhere else, so there is no inversion, and the exit
+        // path is the single funnel for exit + fault-kill.
+        crate::surfaces::drop_owner_surfaces(current.0 as u32);
+        super::gpu::release_if_compositor(current.0 as u32);
         let Some(next) = scheduler.pick_next() else {
             return;
         };

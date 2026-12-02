@@ -92,6 +92,11 @@ pub mod trap;
 /// the x86 `iretq` loader — ELF parse, user-page mapping,
 /// `StartInfo`, the spawn table.
 pub mod userspace;
+/// The riscv64 virtio-input glue (Desktop Phase 1): probe the
+/// DTB's virtio slots for device ID 18, keep the keyboards and
+/// mice that come up, wire their PLIC IRQs, and feed their
+/// events into one kernel ring the `input_poll` syscall drains.
+pub mod virtio_input;
 
 /// The riscv trap frame, re-exported at the module root (it lives
 /// in [`frame`] now, with the dispatcher).

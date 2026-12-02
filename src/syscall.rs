@@ -10,7 +10,8 @@
 //! `yield` 24, `getpid` 39, `spawn` 57, `exit` 60, `wait` 61,
 //! `uptime` 1000 — the last is RustOS-private, added in Batch 9
 //! for the shell — plus the IPC calls `msg_send` 1001, `msg_recv`
-//! 1002, `msg_try_recv` 1003, added in Batch 12). The kernel
+//! 1002, `msg_try_recv` 1003, added in Batch 12, `ping` 1004
+//! (Phase 7), and `input_poll` 1005 (Desktop Phase 1). The kernel
 //! therefore cannot drift from libc — the numbers come from the
 //! same constants the userspace wrappers use.
 //!
@@ -137,6 +138,55 @@
 //! * `msg_try_recv` (1003): like `msg_recv`, but returns `-EAGAIN`
 //!   at once when the mailbox is empty instead of blocking.
 //!
+//! * `input_poll` (1005, Desktop Phase 1): `buf`, `len` — copy one
+//!   queued input event into `buf` (at least one [`InputEvent`],
+//!   12 bytes) and return 1, or `-EAGAIN` when the queue is empty.
+//!   Non-blocking, like `msg_try_recv`: the consumer polls and
+//!   yields on empty. A buffer shorter than one event is `-EINVAL`,
+//!   a bad pointer `-EFAULT`. Desktop Phase 3 routes the queue:
+//!   keyboard events go only to the focused pid (or any poller
+//!   while no focus is set, never to the compositor), mouse
+//!   events only to the takeover pid once one exists — a caller
+//!   whose pid does not match the head event's destination gets
+//!   `-EAGAIN` without consuming it (see
+//!   [`crate::arch::riscv64::virtio_input::is_deliverable`]).
+//!
+//! * `focus_set` (1011, Desktop Phase 3): `pid` — set the
+//!   keyboard-focus pid (see [`SyscallDevices::focus_set`]): 0 on
+//!   success, `-ESRCH` for an unknown pid. `pid == 0` clears the
+//!   focus (back to legacy any-poller keyboard delivery).
+//!
+//! * `task_list` (1012, Desktop Phase 3): `buf`, `len` — fill
+//!   `buf` with [`TaskInfo`] entries (one per live userspace
+//!   task, pid order, up to `len / TASK_INFO_LEN` entries) and
+//!   return how many were written. A buffer holding no whole
+//!   entry returns 0, never an error (see
+//!   [`SyscallDevices::task_list`]).
+//!
+//! * `fb_takeover` (1006, Desktop Phase 2): no args — register the
+//!   caller as the compositor (see [`SyscallDevices::fb_takeover`]).
+//!   Only one compositor at a time (`-EBUSY` for a second caller);
+//!   after takeover the kernel stops mirroring prints to the
+//!   display and only the compositor may `fb_blit` /
+//!   `surface_read`.
+//! * `fb_blit` (1007, Desktop Phase 2): `buf`, `len`,
+//!   `packed_rect` — copy a Bgr rect into the kernel framebuffer
+//!   and flush it (see [`SyscallDevices::fb_blit`]). Compositor-
+//!   only (`-EPERM`); a short buffer, an out-of-screen rect, or
+//!   an oversize rect is `-EINVAL`.
+//! * `surface_submit` (1008, Desktop Phase 2): `id`,
+//!   `packed_geom`, `buf` — submit pixels into the kernel surface
+//!   relay pool (see [`SyscallDevices::surface_submit`]). `id == 0`
+//!   allocates and returns the new id; `id != 0` updates the
+//!   caller's own surface. Oversize is `-EFBIG`, a full pool is
+//!   `-ENOSPC`.
+//! * `surface_destroy` (1009, Desktop Phase 2): `id` — destroy the
+//!   caller's own surface (`-ESRCH` unknown, `-EPERM` not yours).
+//! * `surface_read` (1010, Desktop Phase 2): `id`, `buf`, `len` —
+//!   compositor-only read of one surface's header plus pixels
+//!   (see [`SyscallDevices::surface_read`]). A zero-length call
+//!   probes for the total size; a short buffer is `-EINVAL`.
+//!
 //! Pointer validation: a null buffer is `-EFAULT`, a length over 1
 //! MiB is `-EINVAL`, and — since Batch 8 — a buffer from a ring-3
 //! caller is checked against the mapped user regions (see
@@ -184,11 +234,14 @@ pub const SYSCALL_VECTOR: u8 = 0x80;
 /// `rustos-syscall` (the single source of truth, Batch 12) so
 /// they can never drift from `rustos-libc`.
 pub use rustos_syscall::{
-    syscall_name, ERR_AGAIN, ERR_BADF, ERR_FAULT, ERR_HOSTUNREACH, ERR_INVAL, ERR_IO, ERR_ISDIR,
-    ERR_MFILE, ERR_NOENT, ERR_NOMEM, ERR_NOSYS, ERR_NOTDIR, ERR_SRCH, ERR_TIMEDOUT, FD_STDERR,
-    FD_STDIN, FD_STDOUT, O_CREAT, O_DIRECTORY, O_TRUNC, O_WRONLY, SYS_CLOSE, SYS_EXIT, SYS_GETPID,
-    SYS_MSG_RECV, SYS_MSG_SEND, SYS_MSG_TRY_RECV, SYS_OPEN, SYS_PING, SYS_READ, SYS_SPAWN,
-    SYS_UPTIME, SYS_WAIT, SYS_WRITE, SYS_YIELD,
+    syscall_name, unpack_blit_rect, unpack_surface_geom, InputEvent, ERR_AGAIN, ERR_BADF,
+    ERR_BUSY, ERR_FAULT, ERR_FBIG, ERR_HOSTUNREACH, ERR_INVAL, ERR_IO, ERR_ISDIR, ERR_MFILE,
+    ERR_NOENT, ERR_NOMEM, ERR_NOSPC, ERR_NOSYS, ERR_NOTDIR, ERR_PERM, ERR_SRCH, ERR_TIMEDOUT, FB_BLIT_MAX_PIXELS,
+    FD_STDERR, FD_STDIN, FD_STDOUT, INPUT_EVENT_LEN, MAX_SURFACE_H, MAX_SURFACE_W, O_CREAT,
+    O_DIRECTORY, O_TRUNC, O_WRONLY, SYS_CLOSE, SYS_EXIT, SYS_FB_BLIT, SYS_FB_TAKEOVER, SYS_FOCUS_SET, SYS_GETPID,
+    SYS_INPUT_POLL, SYS_MSG_RECV, SYS_MSG_SEND, SYS_MSG_TRY_RECV, SYS_OPEN, SYS_PING, SYS_READ,
+    SYS_SPAWN, SYS_SURFACE_DESTROY, SYS_SURFACE_READ, SYS_SURFACE_SUBMIT, SYS_TASK_LIST, SYS_UPTIME, SYS_WAIT,
+    SYS_WRITE, SYS_YIELD, SURFACE_HEADER_LEN, TASK_INFO_LEN, TaskInfo,
 };
 /// What a syscall did, re-exported from `rustos-syscall`:
 /// `Returned` carries the value that goes back in the caller's
@@ -300,6 +353,108 @@ pub trait SyscallDevices {
     /// without a network compile unchanged.
     fn ping(&mut self, target_ip: u32) -> Result<u64, i64> {
         let _ = target_ip;
+        Err(ERR_NOSYS)
+    }
+    /// Poll one queued input event (Desktop Phase 1): copy the
+    /// oldest queued event into the first [`INPUT_EVENT_LEN`]
+    /// bytes of `buf` and return `Ok(1)` (one event delivered —
+    /// the return counts events, not bytes, so the caller knows
+    /// exactly one event landed); `Err(-EAGAIN)` when the queue
+    /// is empty. The default body is `-ENOSYS`, so backends
+    /// without input devices (x86, which has no virtio-input)
+    /// compile unchanged. `buf` is at least [`INPUT_EVENT_LEN`]
+    /// bytes — the handler checks that before calling.
+    fn input_try_poll(&mut self, buf: &mut [u8]) -> Result<usize, i64> {
+        let _ = buf;
+        Err(ERR_NOSYS)
+    }
+    /// Register the caller as the compositor (Desktop Phase 2):
+    /// after this the kernel stops mirroring console prints to
+    /// the display, and only this task may `fb_blit` /
+    /// `surface_read`. `Ok(0)` on success (including an
+    /// idempotent re-takeover); `Err(-EBUSY)` when another task
+    /// already holds it. The default body is `-ENOSYS`, so
+    /// backends without a display (x86, which has no virtio-gpu
+    /// takeover) compile unchanged.
+    fn fb_takeover(&mut self) -> Result<u64, i64> {
+        Err(ERR_NOSYS)
+    }
+    /// Copy `pixels` (exactly `w*h*4` Bgr bytes, row-major,
+    /// caller stride == `w`) into the kernel framebuffer at
+    /// (`x`, `y`) and flush that rect (Desktop Phase 2).
+    /// `Ok(0)` on success; `Err(-EPERM)` when the caller is not
+    /// the registered compositor, `Err(-EINVAL)` for an
+    /// out-of-screen rect, `Err(-ENOSYS)` with no display. The
+    /// default body is `-ENOSYS`, so backends without a display
+    /// compile unchanged. The handler validated the buffer and
+    /// the geometry before calling.
+    fn fb_blit(&mut self, pixels: &[u8], x: u32, y: u32, w: u32, h: u32) -> Result<u64, i64> {
+        let _ = (pixels, x, y, w, h);
+        Err(ERR_NOSYS)
+    }
+    /// Submit pixels into the kernel surface relay pool
+    /// (Desktop Phase 2): `id == 0` allocates a new surface and
+    /// returns its id; `id != 0` updates the caller's OWN
+    /// surface. `pixels` is exactly `w*h*4` Bgr bytes (the
+    /// handler validated the length). `Err(-EFBIG)` for oversize
+    /// geometry, `Err(-ENOSPC)` for a full pool, `Err(-EPERM)`
+    /// for another task's id, `Err(-ESRCH)` for an unknown id.
+    /// The default body is `-ENOSYS`, so backends without a pool
+    /// compile unchanged.
+    fn surface_submit(
+        &mut self,
+        id: u64,
+        x: u32,
+        y: u32,
+        w: u32,
+        h: u32,
+        z: u32,
+        pixels: &[u8],
+    ) -> Result<u64, i64> {
+        let _ = (id, x, y, w, h, z, pixels);
+        Err(ERR_NOSYS)
+    }
+    /// Destroy the caller's own surface (Desktop Phase 2):
+    /// `Ok(0)` on success; `Err(-ESRCH)` unknown id,
+    /// `Err(-EPERM)` not yours. The default body is `-ENOSYS`,
+    /// so backends without a pool compile unchanged.
+    fn surface_destroy(&mut self, id: u64) -> Result<u64, i64> {
+        let _ = id;
+        Err(ERR_NOSYS)
+    }
+    /// Copy one surface's header plus pixels into `buf`
+    /// (Desktop Phase 2): `Ok(n)` is the bytes written, or —
+    /// when `buf` is empty (the probe) — the total bytes the
+    /// surface needs. Compositor-only: `Err(-EPERM)` otherwise.
+    /// `Err(-ESRCH)` unknown id, `Err(-EINVAL)` short buffer.
+    /// The default body is `-ENOSYS`, so backends without a pool
+    /// compile unchanged.
+    fn surface_read(&mut self, id: u64, buf: &mut [u8]) -> Result<usize, i64> {
+        let _ = (id, buf);
+        Err(ERR_NOSYS)
+    }
+    /// Set the keyboard-focus pid (Desktop Phase 3): after this,
+    /// keyboard events from `input_poll` go ONLY to `pid` — any
+    /// other caller gets `-EAGAIN` without consuming the event
+    /// (the ring supports peek/conditional-consume). `pid == 0`
+    /// clears the focus (back to the legacy Phase 1 behaviour:
+    /// any poller gets keyboard events). `Ok(())` on success;
+    /// `Err(-ESRCH)` for an unknown (or dead) pid. The default
+    /// body is `-ENOSYS`, so backends without input routing
+    /// (x86, which has no virtio-input) compile unchanged.
+    fn focus_set(&mut self, pid: u64) -> Result<(), i64> {
+        let _ = pid;
+        Err(ERR_NOSYS)
+    }
+    /// Fill `buf` with [`TaskInfo`] entries (Desktop Phase 3):
+    /// one per live userspace task, in pid order, up to
+    /// `buf.len() / TASK_INFO_LEN` entries. `Ok(n)` is how many
+    /// entries were written; a buffer holding no whole entry
+    /// returns `Ok(0)`, never an error. Kernel tasks (idle,
+    /// workers) are not listed. The default body is `-ENOSYS`,
+    /// so backends without a task table (x86) compile unchanged.
+    fn task_list(&mut self, buf: &mut [u8]) -> Result<usize, i64> {
+        let _ = buf;
         Err(ERR_NOSYS)
     }
 }
@@ -454,6 +609,14 @@ pub static DISPATCH_TABLE: &[(u64, &str, DispatchHandler)] = &[
     (SYS_MSG_RECV, "msg_recv", handle_msg_recv),
     (SYS_MSG_TRY_RECV, "msg_try_recv", handle_msg_try_recv),
     (SYS_PING, "ping", handle_ping),
+    (SYS_INPUT_POLL, "input_poll", handle_input_poll),
+    (SYS_FB_TAKEOVER, "fb_takeover", handle_fb_takeover),
+    (SYS_FB_BLIT, "fb_blit", handle_fb_blit),
+    (SYS_SURFACE_SUBMIT, "surface_submit", handle_surface_submit),
+    (SYS_SURFACE_DESTROY, "surface_destroy", handle_surface_destroy),
+    (SYS_SURFACE_READ, "surface_read", handle_surface_read),
+    (SYS_FOCUS_SET, "focus_set", handle_focus_set),
+    (SYS_TASK_LIST, "task_list", handle_task_list),
 ];
 
 fn handle_read(a0: u64, a1: u64, a2: u64, devices: &mut dyn SyscallDevices) -> SyscallOutcome {
@@ -643,6 +806,242 @@ fn handle_ping(
     match devices.ping(a0 as u32) {
         Ok(ms) => SyscallOutcome::Returned(ms as i64),
         Err(e) => SyscallOutcome::Returned(e),
+    }
+}
+
+/// `input_poll` (1005, Desktop Phase 1): `a0` is the output
+/// buffer pointer, `a1` is its length in bytes. Copies one
+/// queued input event ([`InputEvent`], [`INPUT_EVENT_LEN`]
+/// bytes) into the buffer and returns 1 (one event delivered),
+/// or `-EAGAIN` when the queue is empty. A buffer shorter than
+/// one event is `-EINVAL` (checked before the pointer is read,
+/// so a short buffer never dereferences anything), a null or
+/// unmapped buffer is `-EFAULT` (same rule as the other
+/// copy-out syscalls — [`checked_buf_mut`]). Non-blocking, like
+/// `msg_try_recv`: the shell polls and yields on empty, so it
+/// never spins and never blocks the other tasks. The return
+/// counts events, not bytes — one event is the whole delivery,
+/// so 1 is the only success value.
+fn handle_input_poll(
+    a0: u64,
+    a1: u64,
+    _a2: u64,
+    devices: &mut dyn SyscallDevices,
+) -> SyscallOutcome {
+    use SyscallOutcome::*;
+    let user = devices.is_user_caller();
+    let len = match checked_len(a1) {
+        Ok(l) => l,
+        Err(e) => return Returned(e),
+    };
+    if len < INPUT_EVENT_LEN {
+        return Returned(ERR_INVAL);
+    }
+    let buf = match checked_buf_mut(a0, len, user) {
+        Ok(b) => b,
+        Err(e) => return Returned(e),
+    };
+    match devices.input_try_poll(buf) {
+        Ok(n) => Returned(n as i64),
+        Err(e) => Returned(e),
+    }
+}
+
+/// `fb_takeover` (1006, Desktop Phase 2): no arguments.
+/// Registers the caller as the compositor (see
+/// [`SyscallDevices::fb_takeover`]): 0 on success (including an
+/// idempotent re-takeover), `-EBUSY` for a second compositor,
+/// `-ENOSYS` with no display. No buffer to validate.
+fn handle_fb_takeover(
+    _a0: u64,
+    _a1: u64,
+    _a2: u64,
+    devices: &mut dyn SyscallDevices,
+) -> SyscallOutcome {
+    match devices.fb_takeover() {
+        Ok(v) => SyscallOutcome::Returned(v as i64),
+        Err(e) => SyscallOutcome::Returned(e),
+    }
+}
+
+/// `fb_blit` (1007, Desktop Phase 2): `a0` is the pixel buffer
+/// pointer, `a1` is its length in bytes, `a2` is the rect packed
+/// by [`rustos_syscall::pack_blit_rect`] (`x`/`y`/`w`/`h` in
+/// 12-bit fields — the dispatcher carries three register
+/// arguments, and a blit needs six values, so the rect travels
+/// packed; see `rustos-syscall` for why the packing, not a wider
+/// dispatcher, is the shape). Copies the rect into the kernel
+/// framebuffer at (`x`, `y`) and flushes it, or the negative
+/// errno from the devices (`-EPERM` for a non-compositor,
+/// `-EINVAL` for an out-of-screen rect, `-ENOSYS` with no
+/// display). The geometry cap is checked before the pointer is
+/// read, so an oversize rect never dereferences anything — and
+/// the 1 MiB `checked_len` cap is deliberately NOT applied here:
+/// a full-screen blit is 3 MiB of pixels, and the geometry cap
+/// ([`FB_BLIT_MAX_PIXELS`], the screen itself) bounds the copy
+/// instead. A buffer shorter than `w*h*4` is `-EINVAL`, a null
+/// or unmapped buffer is `-EFAULT` (same rule as the other
+/// copy-in syscalls — [`checked_buf`]).
+fn handle_fb_blit(
+    a0: u64,
+    a1: u64,
+    a2: u64,
+    devices: &mut dyn SyscallDevices,
+) -> SyscallOutcome {
+    use SyscallOutcome::*;
+    let user = devices.is_user_caller();
+    let (x, y, w, h) = unpack_blit_rect(a2);
+    if w == 0 || h == 0 {
+        return Returned(ERR_INVAL);
+    }
+    if (w as u64) * (h as u64) > FB_BLIT_MAX_PIXELS {
+        return Returned(ERR_INVAL);
+    }
+    let need = (w as usize) * (h as usize) * 4;
+    if (a1 as usize) < need {
+        return Returned(ERR_INVAL);
+    }
+    let bytes = match checked_buf(a0, a1 as usize, user) {
+        Ok(b) => b,
+        Err(e) => return Returned(e),
+    };
+    match devices.fb_blit(&bytes[..need], x, y, w, h) {
+        Ok(v) => Returned(v as i64),
+        Err(e) => Returned(e),
+    }
+}
+
+/// `surface_submit` (1008, Desktop Phase 2): `a0` is the surface
+/// id (0 allocates), `a1` is the geometry packed by
+/// [`rustos_syscall::pack_surface_geom`] (`x`/`y`/`w`/`h` in
+/// 12-bit fields, `z` in 8 — the dispatcher carries three
+/// register arguments, and a submit needs eight values, so the
+/// geometry travels packed and the pixel length is implicit in
+/// it: `w*h*4`), `a2` is the pixel buffer pointer. Returns the
+/// surface id, or the negative errno (`-EFBIG` oversize,
+/// `-ENOSPC` full pool, `-EPERM` another task's id, `-ESRCH`
+/// unknown id, `-EFAULT` bad pointer). The geometry is checked
+/// before the pointer is read, so an oversize submit never
+/// dereferences anything; the pixel length needs no
+/// `checked_len` cap (at most 256x256x4 = 256 KiB).
+fn handle_surface_submit(
+    a0: u64,
+    a1: u64,
+    a2: u64,
+    devices: &mut dyn SyscallDevices,
+) -> SyscallOutcome {
+    use SyscallOutcome::*;
+    let user = devices.is_user_caller();
+    let (x, y, w, h, z) = unpack_surface_geom(a1);
+    if w == 0 || h == 0 {
+        return Returned(ERR_INVAL);
+    }
+    if w > MAX_SURFACE_W || h > MAX_SURFACE_H {
+        return Returned(ERR_FBIG);
+    }
+    let need = (w as usize) * (h as usize) * 4;
+    let bytes = match checked_buf(a2, need, user) {
+        Ok(b) => b,
+        Err(e) => return Returned(e),
+    };
+    match devices.surface_submit(a0, x, y, w, h, z, bytes) {
+        Ok(id) => Returned(id as i64),
+        Err(e) => Returned(e),
+    }
+}
+
+/// `surface_destroy` (1009, Desktop Phase 2): `a0` is the
+/// surface id. Returns 0, or `-ESRCH` for an unknown id,
+/// `-EPERM` for another task's surface. No buffer to validate.
+fn handle_surface_destroy(
+    a0: u64,
+    _a1: u64,
+    _a2: u64,
+    devices: &mut dyn SyscallDevices,
+) -> SyscallOutcome {
+    match devices.surface_destroy(a0) {
+        Ok(v) => SyscallOutcome::Returned(v as i64),
+        Err(e) => SyscallOutcome::Returned(e),
+    }
+}
+
+/// `surface_read` (1010, Desktop Phase 2): `a0` is the surface
+/// id, `a1` is the output buffer pointer, `a2` is its length.
+/// Compositor-only: copies one surface's header plus pixels and
+/// returns the bytes written — or, for a zero-length buffer
+/// (the probe), the total bytes the surface needs without
+/// copying. A buffer shorter than the surface is `-EINVAL` (the
+/// surface stays for a bigger buffer, like a too-small
+/// `msg_recv`), an unknown id is `-ESRCH`, a non-compositor is
+/// `-EPERM`. The length cap applies here (a surface needs at
+/// most 32 + 256 KiB, under 1 MiB); the pointer is validated
+/// before the devices are called.
+fn handle_surface_read(
+    a0: u64,
+    a1: u64,
+    a2: u64,
+    devices: &mut dyn SyscallDevices,
+) -> SyscallOutcome {
+    use SyscallOutcome::*;
+    let user = devices.is_user_caller();
+    let len = match checked_len(a2) {
+        Ok(l) => l,
+        Err(e) => return Returned(e),
+    };
+    let buf = match checked_buf_mut(a1, len, user) {
+        Ok(b) => b,
+        Err(e) => return Returned(e),
+    };
+    match devices.surface_read(a0, buf) {
+        Ok(n) => Returned(n as i64),
+        Err(e) => Returned(e),
+    }
+}
+
+/// `focus_set` (1011, Desktop Phase 3): `a0` is the pid to
+/// focus (0 clears the focus). Returns 0, or `-ESRCH` for an
+/// unknown pid, `-ENOSYS` with no input routing (the trait
+/// default — x86). No buffer to validate.
+fn handle_focus_set(
+    a0: u64,
+    _a1: u64,
+    _a2: u64,
+    devices: &mut dyn SyscallDevices,
+) -> SyscallOutcome {
+    match devices.focus_set(a0) {
+        Ok(()) => SyscallOutcome::Returned(0),
+        Err(e) => SyscallOutcome::Returned(e),
+    }
+}
+
+/// `task_list` (1012, Desktop Phase 3): `a0` is the output
+/// buffer pointer, `a1` is its length in bytes. Fills the buffer
+/// with [`TaskInfo`] entries (one per live userspace task, pid
+/// order) and returns how many entries were written — a buffer
+/// holding no whole entry returns 0, never an error. A null or
+/// unmapped buffer is `-EFAULT` (same rule as the other copy-out
+/// syscalls — [`checked_buf_mut`]); the 1 MiB `checked_len` cap
+/// applies (a task list never needs more). `-ENOSYS` with no
+/// task table (the trait default — x86).
+fn handle_task_list(
+    a0: u64,
+    a1: u64,
+    _a2: u64,
+    devices: &mut dyn SyscallDevices,
+) -> SyscallOutcome {
+    use SyscallOutcome::*;
+    let user = devices.is_user_caller();
+    let len = match checked_len(a1) {
+        Ok(l) => l,
+        Err(e) => return Returned(e),
+    };
+    let buf = match checked_buf_mut(a0, len, user) {
+        Ok(b) => b,
+        Err(e) => return Returned(e),
+    };
+    match devices.task_list(buf) {
+        Ok(n) => Returned(n as i64),
+        Err(e) => Returned(e),
     }
 }
 
@@ -1311,6 +1710,27 @@ mod tests {
         /// the scheduler's per-task table, kept local because
         /// the host has no scheduler running.
         fds: [Option<rustos_scheduler::OpenFile>; rustos_scheduler::MAX_OPEN_FILES],
+        /// Staged input events (Desktop Phase 1): the fake's
+        /// half of the kernel's input ring — tests stage events
+        /// here (the trap handler's push side) and the
+        /// dispatcher pops them through `input_try_poll` (the
+        /// syscall's pop side). FIFO, oldest first.
+        input: alloc::collections::VecDeque<InputEvent>,
+        /// Fake framebuffer for the Desktop Phase 2 blit tests:
+        /// `fb_width` x `fb_height` Bgr pixels. The fake's
+        /// `fb_blit` copies into it (bounds-checked against its
+        /// own geometry, like the real GPU — the copy math is
+        /// the real `gpu::copy_rect_into`); `compositor_pid`
+        /// records the takeover (0 = none).
+        fb: Vec<u32>,
+        fb_width: u32,
+        fb_height: u32,
+        compositor_pid: u32,
+        /// The fake's half of the kernel surface relay pool: the
+        /// real [`crate::surfaces::SurfaceStore`], so the
+        /// dispatcher tests drive the real pool logic through the
+        /// real handlers.
+        surfaces: crate::surfaces::SurfaceStore,
     }
 
     /// A staged sender, run while the receiver "sleeps" in
@@ -1343,7 +1763,19 @@ mod tests {
                 fs_image: Vec::new(),
                 disk: None,
                 fds: [None; rustos_scheduler::MAX_OPEN_FILES],
+                input: alloc::collections::VecDeque::new(),
+                fb: alloc::vec![0u32; 64 * 48],
+                fb_width: 64,
+                fb_height: 48,
+                compositor_pid: 0,
+                surfaces: crate::surfaces::SurfaceStore::new(),
             }
+        }
+
+        /// Stage one input event for the `input_poll` tests
+        /// (the trap handler's push side, faked).
+        fn stage_input_event(&mut self, ev: InputEvent) {
+            self.input.push_back(ev);
         }
 
         /// Install a ramdisk image for the file-syscall tests.
@@ -1408,6 +1840,92 @@ mod tests {
 
         fn ipc_try_recv(&mut self, buf: &mut [u8]) -> Result<usize, i64> {
             crate::ipc::try_recv_from(&mut self.ipc, self.pid, buf)
+        }
+
+        fn input_try_poll(&mut self, buf: &mut [u8]) -> Result<usize, i64> {
+            // Desktop Phase 1: the fake's half of the kernel's
+            // input ring — pop the oldest staged event into the
+            // first INPUT_EVENT_LEN bytes and return 1 (one
+            // event delivered), or -EAGAIN when the queue is
+            // empty. A buffer shorter than one event is -EINVAL
+            // (the handler checks first, so this is
+            // belt-and-braces for a direct trait caller).
+            let Some(ev) = self.input.pop_front() else {
+                return Err(ERR_AGAIN);
+            };
+            let Some(slot) = buf.get_mut(..INPUT_EVENT_LEN) else {
+                self.input.push_front(ev);
+                return Err(ERR_INVAL);
+            };
+            slot.copy_from_slice(&ev.to_bytes());
+            Ok(1)
+        }
+
+        fn fb_takeover(&mut self) -> Result<u64, i64> {
+            // Desktop Phase 2: the fake's half of the takeover —
+            // one compositor at a time, idempotent for the owner
+            // (the same rule as `gpu::take_over`, over the fake's
+            // pid instead of the GPU static).
+            if self.compositor_pid != 0 && self.compositor_pid != self.pid {
+                return Err(ERR_BUSY);
+            }
+            self.compositor_pid = self.pid;
+            Ok(0)
+        }
+
+        fn fb_blit(&mut self, pixels: &[u8], x: u32, y: u32, w: u32, h: u32) -> Result<u64, i64> {
+            // Desktop Phase 2: only the registered compositor
+            // blits; the copy itself is the real
+            // `gpu::copy_rect_into` over the fake's framebuffer
+            // (its own 64x48 geometry — the bounds check is the
+            // same rule as the live `gpu::blit`).
+            if self.compositor_pid != self.pid {
+                return Err(ERR_PERM);
+            }
+            crate::arch::riscv64_gpu::copy_rect_into(
+                &mut self.fb,
+                self.fb_width as usize,
+                pixels,
+                x as usize,
+                y as usize,
+                w as usize,
+                h as usize,
+            )?;
+            Ok(0)
+        }
+
+        fn surface_submit(
+            &mut self,
+            id: u64,
+            x: u32,
+            y: u32,
+            w: u32,
+            h: u32,
+            z: u32,
+            pixels: &[u8],
+        ) -> Result<u64, i64> {
+            // Desktop Phase 2: the id travels as u64 (the
+            // register), the pool holds u32s — an id past u32 is
+            // no surface at all (-ESRCH, never a truncation).
+            let id = u32::try_from(id).map_err(|_| ERR_SRCH)?;
+            Ok(self.surfaces.submit(self.pid, id, x, y, w, h, z, pixels)? as u64)
+        }
+
+        fn surface_destroy(&mut self, id: u64) -> Result<u64, i64> {
+            let id = u32::try_from(id).map_err(|_| ERR_SRCH)?;
+            self.surfaces.destroy(self.pid, id)?;
+            Ok(0)
+        }
+
+        fn surface_read(&mut self, id: u64, buf: &mut [u8]) -> Result<usize, i64> {
+            // Desktop Phase 2: compositor-only, like the live
+            // devices — the pool itself does not know who the
+            // compositor is, so the gate lives here.
+            if self.compositor_pid != self.pid {
+                return Err(ERR_PERM);
+            }
+            let id = u32::try_from(id).map_err(|_| ERR_SRCH)?;
+            self.surfaces.read(id, buf)
         }
 
         fn ipc_block_and_switch(&mut self) {
@@ -1525,6 +2043,21 @@ mod tests {
         assert_eq!(SYS_MSG_TRY_RECV, 1003);
         // Phase 7 (RISC-V port): ping takes the next slot.
         assert_eq!(SYS_PING, 1004);
+        // Desktop Phase 1: input_poll takes the next slot.
+        assert_eq!(SYS_INPUT_POLL, 1005);
+        // Desktop Phase 2: the compositor calls take the next
+        // five slots.
+        assert_eq!(SYS_FB_TAKEOVER, 1006);
+        assert_eq!(SYS_FB_BLIT, 1007);
+        assert_eq!(SYS_SURFACE_SUBMIT, 1008);
+        assert_eq!(SYS_SURFACE_DESTROY, 1009);
+        assert_eq!(SYS_SURFACE_READ, 1010);
+        // Desktop Phase 3: focus + task list take the next two
+        // slots.
+        assert_eq!(SYS_FOCUS_SET, 1011);
+        assert_eq!(SYS_TASK_LIST, 1012);
+        assert_eq!(TASK_INFO_LEN, 24);
+        assert_eq!(INPUT_EVENT_LEN, 12);
         assert_eq!(FD_STDIN, 0);
         assert_eq!(FD_STDOUT, 1);
         assert_eq!(FD_STDERR, 2);
@@ -1573,7 +2106,18 @@ mod tests {
         }
         assert!(lookup(DISPATCH_TABLE, 4).is_none());
         assert!(lookup(DISPATCH_TABLE, 999).is_none());
-        assert!(lookup(DISPATCH_TABLE, 1005).is_none());
+        // 1012 was the unknown probe here until Desktop Phase 3
+        // defined focus_set (1011) and task_list (1012); the next
+        // free slot is 1013.
+        assert!(lookup(DISPATCH_TABLE, 1005).is_some());
+        assert!(lookup(DISPATCH_TABLE, 1006).is_some());
+        assert!(lookup(DISPATCH_TABLE, 1007).is_some());
+        assert!(lookup(DISPATCH_TABLE, 1008).is_some());
+        assert!(lookup(DISPATCH_TABLE, 1009).is_some());
+        assert!(lookup(DISPATCH_TABLE, 1010).is_some());
+        assert!(lookup(DISPATCH_TABLE, 1011).is_some());
+        assert!(lookup(DISPATCH_TABLE, 1012).is_some());
+        assert!(lookup(DISPATCH_TABLE, 1013).is_none());
     }
 
     #[test]
@@ -1586,6 +2130,447 @@ mod tests {
         assert_eq!(
             dispatch(SYS_PING, target, 0, 0, &mut dev),
             SyscallOutcome::Returned(ERR_NOSYS)
+        );
+    }
+
+    #[test]
+    fn dispatch_fb_takeover_is_single_owner_and_idempotent() {
+        // Desktop Phase 2: the first caller registers (0), the
+        // same caller re-taking over is success (idempotent —
+        // the init-restart path), and a second caller is -EBUSY.
+        // The fake's pid is the caller, so a second devices
+        // object stands in for the second task — but the
+        // takeover state lives in the devices, so the two tasks
+        // need one shared fake: the test switches `dev.pid`
+        // instead (the pid is just the current-pid source).
+        let mut dev = TestDevices::new(6);
+        assert_eq!(
+            dispatch(SYS_FB_TAKEOVER, 0, 0, 0, &mut dev),
+            SyscallOutcome::Returned(0)
+        );
+        assert_eq!(
+            dispatch(SYS_FB_TAKEOVER, 0, 0, 0, &mut dev),
+            SyscallOutcome::Returned(0)
+        );
+        dev.pid = 4;
+        assert_eq!(
+            dispatch(SYS_FB_TAKEOVER, 0, 0, 0, &mut dev),
+            SyscallOutcome::Returned(ERR_BUSY)
+        );
+        dev.pid = 6;
+        assert_eq!(
+            dispatch(SYS_FB_TAKEOVER, 0, 0, 0, &mut dev),
+            SyscallOutcome::Returned(0)
+        );
+    }
+
+    #[test]
+    fn dispatch_fb_blit_copies_pixels_and_rejects_bad_calls() {
+        // Desktop Phase 2: a 2x2 Bgr rect at (1, 1) lands in the
+        // fake's framebuffer, pixel-exact — and only for the
+        // registered compositor.
+        let mut dev = TestDevices::new(6);
+        let px: Vec<u8> = [0x11u32, 0x22, 0x33, 0x44]
+            .iter()
+            .flat_map(|w| w.to_le_bytes())
+            .collect();
+        let packed = rustos_syscall::pack_blit_rect(1, 1, 2, 2);
+        // Not the compositor yet: -EPERM, nothing written.
+        assert_eq!(
+            dispatch(
+                SYS_FB_BLIT,
+                px.as_ptr() as u64,
+                px.len() as u64,
+                packed,
+                &mut dev
+            ),
+            SyscallOutcome::Returned(ERR_PERM)
+        );
+        assert_eq!(dev.fb, vec![0u32; 64 * 48]);
+        // Take over, then the same blit lands.
+        assert_eq!(
+            dispatch(SYS_FB_TAKEOVER, 0, 0, 0, &mut dev),
+            SyscallOutcome::Returned(0)
+        );
+        assert_eq!(
+            dispatch(
+                SYS_FB_BLIT,
+                px.as_ptr() as u64,
+                px.len() as u64,
+                packed,
+                &mut dev
+            ),
+            SyscallOutcome::Returned(0)
+        );
+        // The fake framebuffer is 64 wide: row 1 starts at 64.
+        assert_eq!(dev.fb[64 + 1], 0x11);
+        assert_eq!(dev.fb[64 + 2], 0x22);
+        assert_eq!(dev.fb[128 + 1], 0x33);
+        assert_eq!(dev.fb[128 + 2], 0x44);
+        assert_eq!(dev.fb[0], 0);
+        // A short buffer is -EINVAL (checked before the copy).
+        assert_eq!(
+            dispatch(
+                SYS_FB_BLIT,
+                px.as_ptr() as u64,
+                8,
+                packed,
+                &mut dev
+            ),
+            SyscallOutcome::Returned(ERR_INVAL)
+        );
+        // An out-of-screen rect is -EINVAL.
+        let off = rustos_syscall::pack_blit_rect(63, 0, 2, 2);
+        assert_eq!(
+            dispatch(
+                SYS_FB_BLIT,
+                px.as_ptr() as u64,
+                px.len() as u64,
+                off,
+                &mut dev
+            ),
+            SyscallOutcome::Returned(ERR_INVAL)
+        );
+        // An oversize rect (over the screen's pixels) is -EINVAL
+        // before any dereference — a null pointer with an
+        // oversize rect is still -EINVAL, not -EFAULT.
+        let big = rustos_syscall::pack_blit_rect(0, 0, 1024, 769);
+        assert_eq!(
+            dispatch(SYS_FB_BLIT, 0, 1 << 20, big, &mut dev),
+            SyscallOutcome::Returned(ERR_INVAL)
+        );
+        // A zero-sized rect is -EINVAL; a null buffer with a good
+        // rect is -EFAULT.
+        let zero = rustos_syscall::pack_blit_rect(0, 0, 0, 2);
+        assert_eq!(
+            dispatch(
+                SYS_FB_BLIT,
+                px.as_ptr() as u64,
+                px.len() as u64,
+                zero,
+                &mut dev
+            ),
+            SyscallOutcome::Returned(ERR_INVAL)
+        );
+        assert_eq!(
+            dispatch(SYS_FB_BLIT, 0, px.len() as u64, packed, &mut dev),
+            SyscallOutcome::Returned(ERR_FAULT)
+        );
+    }
+
+    #[test]
+    fn dispatch_fb_blit_user_buffer_must_be_mapped() {
+        // A ring-3 caller whose pixel buffer lies in a registered
+        // user region blits fine; one whose buffer lies nowhere
+        // mapped gets -EFAULT and nothing is written.
+        let px: Vec<u8> = [0x55u32; 4]
+            .iter()
+            .flat_map(|w| w.to_le_bytes())
+            .collect();
+        let packed = rustos_syscall::pack_blit_rect(0, 0, 2, 2);
+        let mut dev = TestDevices::new_user(6);
+        crate::userspace::register_user_region(
+            px.as_ptr() as u64,
+            px.as_ptr() as u64 + px.len() as u64,
+        );
+        assert_eq!(
+            dispatch(SYS_FB_TAKEOVER, 0, 0, 0, &mut dev),
+            SyscallOutcome::Returned(0)
+        );
+        assert_eq!(
+            dispatch(
+                SYS_FB_BLIT,
+                px.as_ptr() as u64,
+                px.len() as u64,
+                packed,
+                &mut dev
+            ),
+            SyscallOutcome::Returned(0)
+        );
+        assert_eq!(dev.fb[0], 0x55);
+        // Same bytes, unmapped address: -EFAULT.
+        let mut dev = TestDevices::new_user(6);
+        assert_eq!(
+            dispatch(SYS_FB_TAKEOVER, 0, 0, 0, &mut dev),
+            SyscallOutcome::Returned(0)
+        );
+        assert_eq!(
+            dispatch(SYS_FB_BLIT, 0x1234, px.len() as u64, packed, &mut dev),
+            SyscallOutcome::Returned(ERR_FAULT)
+        );
+    }
+
+    #[test]
+    fn dispatch_surface_submit_allocate_update_and_errors() {
+        // Desktop Phase 2: allocate (id 0 -> 1), update the
+        // caller's own surface, and every error the pool can give.
+        let mut dev = TestDevices::new(4);
+        let px: Vec<u8> = [0xAABBCCDDu32; 4]
+            .iter()
+            .flat_map(|w| w.to_le_bytes())
+            .collect();
+        let geom = rustos_syscall::pack_surface_geom(10, 20, 2, 2, 3);
+        // Allocate: the return is the new id.
+        assert_eq!(
+            dispatch(SYS_SURFACE_SUBMIT, 0, geom, px.as_ptr() as u64, &mut dev),
+            SyscallOutcome::Returned(1)
+        );
+        // Update the same surface (same owner): the id comes back.
+        let px2: Vec<u8> = [0x11223344u32; 4]
+            .iter()
+            .flat_map(|w| w.to_le_bytes())
+            .collect();
+        assert_eq!(
+            dispatch(SYS_SURFACE_SUBMIT, 1, geom, px2.as_ptr() as u64, &mut dev),
+            SyscallOutcome::Returned(1)
+        );
+        assert_eq!(dev.surfaces.get(1).unwrap().pixels, vec![0x11223344; 4]);
+        // Another task's id is -EPERM.
+        dev.pid = 5;
+        assert_eq!(
+            dispatch(SYS_SURFACE_SUBMIT, 1, geom, px.as_ptr() as u64, &mut dev),
+            SyscallOutcome::Returned(ERR_PERM)
+        );
+        // An unknown id is -ESRCH.
+        assert_eq!(
+            dispatch(SYS_SURFACE_SUBMIT, 99, geom, px.as_ptr() as u64, &mut dev),
+            SyscallOutcome::Returned(ERR_SRCH)
+        );
+        // Oversize geometry is -EFBIG before any dereference (a
+        // null pointer with an oversize rect is still -EFBIG).
+        let big = rustos_syscall::pack_surface_geom(0, 0, 257, 1, 0);
+        assert_eq!(
+            dispatch(SYS_SURFACE_SUBMIT, 0, big, 0, &mut dev),
+            SyscallOutcome::Returned(ERR_FBIG)
+        );
+        // A zero-sized surface is -EINVAL; a null buffer with
+        // good geometry is -EFAULT.
+        let zero = rustos_syscall::pack_surface_geom(0, 0, 0, 1, 0);
+        assert_eq!(
+            dispatch(SYS_SURFACE_SUBMIT, 0, zero, px.as_ptr() as u64, &mut dev),
+            SyscallOutcome::Returned(ERR_INVAL)
+        );
+        assert_eq!(
+            dispatch(SYS_SURFACE_SUBMIT, 0, geom, 0, &mut dev),
+            SyscallOutcome::Returned(ERR_FAULT)
+        );
+    }
+
+    #[test]
+    fn dispatch_surface_pool_full_is_enospc() {
+        // Eight surfaces fill the pool; the ninth allocate is
+        // -ENOSPC — but updating an existing one still works.
+        let mut dev = TestDevices::new(4);
+        let px: Vec<u8> = [0u8; 4].to_vec();
+        let geom = rustos_syscall::pack_surface_geom(0, 0, 1, 1, 0);
+        for expect in 1..=8 {
+            assert_eq!(
+                dispatch(SYS_SURFACE_SUBMIT, 0, geom, px.as_ptr() as u64, &mut dev),
+                SyscallOutcome::Returned(expect)
+            );
+        }
+        assert_eq!(
+            dispatch(SYS_SURFACE_SUBMIT, 0, geom, px.as_ptr() as u64, &mut dev),
+            SyscallOutcome::Returned(ERR_NOSPC)
+        );
+        assert_eq!(
+            dispatch(SYS_SURFACE_SUBMIT, 1, geom, px.as_ptr() as u64, &mut dev),
+            SyscallOutcome::Returned(1)
+        );
+    }
+
+    #[test]
+    fn dispatch_surface_destroy_enforces_ownership() {
+        let mut dev = TestDevices::new(4);
+        let px: Vec<u8> = [0u8; 4].to_vec();
+        let geom = rustos_syscall::pack_surface_geom(0, 0, 1, 1, 0);
+        assert_eq!(
+            dispatch(SYS_SURFACE_SUBMIT, 0, geom, px.as_ptr() as u64, &mut dev),
+            SyscallOutcome::Returned(1)
+        );
+        // Another task's surface is -EPERM; unknown is -ESRCH.
+        dev.pid = 5;
+        assert_eq!(
+            dispatch(SYS_SURFACE_DESTROY, 1, 0, 0, &mut dev),
+            SyscallOutcome::Returned(ERR_PERM)
+        );
+        assert_eq!(
+            dispatch(SYS_SURFACE_DESTROY, 99, 0, 0, &mut dev),
+            SyscallOutcome::Returned(ERR_SRCH)
+        );
+        // The owner destroys it; a second destroy is -ESRCH.
+        dev.pid = 4;
+        assert_eq!(
+            dispatch(SYS_SURFACE_DESTROY, 1, 0, 0, &mut dev),
+            SyscallOutcome::Returned(0)
+        );
+        assert_eq!(
+            dispatch(SYS_SURFACE_DESTROY, 1, 0, 0, &mut dev),
+            SyscallOutcome::Returned(ERR_SRCH)
+        );
+    }
+
+    #[test]
+    fn dispatch_surface_read_probes_reads_and_gates_on_compositor() {
+        // Desktop Phase 2: the compositor reads a surface the
+        // shell submitted — header + pixels, exact — and the
+        // probe, the short-buffer error, and the gates around it.
+        let mut dev = TestDevices::new(4);
+        let px: Vec<u8> = [0x01020304u32, 0x05060708]
+            .iter()
+            .flat_map(|w| w.to_le_bytes())
+            .collect();
+        let geom = rustos_syscall::pack_surface_geom(10, 20, 2, 1, 7);
+        assert_eq!(
+            dispatch(SYS_SURFACE_SUBMIT, 0, geom, px.as_ptr() as u64, &mut dev),
+            SyscallOutcome::Returned(1)
+        );
+        // Not the compositor: -EPERM, even for a probe.
+        let mut probe = [0u8; 0];
+        assert_eq!(
+            dispatch(
+                SYS_SURFACE_READ,
+                1,
+                probe.as_mut_ptr() as u64,
+                0,
+                &mut dev
+            ),
+            SyscallOutcome::Returned(ERR_PERM)
+        );
+        // Become the compositor (pid 6) and probe: the total size.
+        dev.pid = 6;
+        assert_eq!(
+            dispatch(SYS_FB_TAKEOVER, 0, 0, 0, &mut dev),
+            SyscallOutcome::Returned(0)
+        );
+        assert_eq!(
+            dispatch(
+                SYS_SURFACE_READ,
+                1,
+                probe.as_mut_ptr() as u64,
+                0,
+                &mut dev
+            ),
+            SyscallOutcome::Returned(SURFACE_HEADER_LEN as i64 + 8)
+        );
+        // A short buffer is -EINVAL, and the surface stays.
+        let mut short = [0u8; 10];
+        assert_eq!(
+            dispatch(
+                SYS_SURFACE_READ,
+                1,
+                short.as_mut_ptr() as u64,
+                short.len() as u64,
+                &mut dev
+            ),
+            SyscallOutcome::Returned(ERR_INVAL)
+        );
+        // A full buffer: header + pixels, exact.
+        let mut buf = [0u8; SURFACE_HEADER_LEN + 8];
+        assert_eq!(
+            dispatch(
+                SYS_SURFACE_READ,
+                1,
+                buf.as_mut_ptr() as u64,
+                buf.len() as u64,
+                &mut dev
+            ),
+            SyscallOutcome::Returned(SURFACE_HEADER_LEN as i64 + 8)
+        );
+        let header = rustos_syscall::SurfaceHeader::from_bytes(
+            buf[..SURFACE_HEADER_LEN].try_into().unwrap(),
+        );
+        assert_eq!(
+            header,
+            // The header carries the submitting pid (4) as its
+            // owner (Desktop Phase 3 — the click-to-focus target).
+            rustos_syscall::SurfaceHeader::new(1, 10, 20, 2, 1, 7, 4)
+        );
+        assert_eq!(&buf[SURFACE_HEADER_LEN..], &px[..]);
+        // An unknown id is -ESRCH; a null buffer is -EFAULT.
+        assert_eq!(
+            dispatch(
+                SYS_SURFACE_READ,
+                99,
+                buf.as_mut_ptr() as u64,
+                buf.len() as u64,
+                &mut dev
+            ),
+            SyscallOutcome::Returned(ERR_SRCH)
+        );
+        assert_eq!(
+            dispatch(SYS_SURFACE_READ, 1, 0, 4, &mut dev),
+            SyscallOutcome::Returned(ERR_FAULT)
+        );
+    }
+
+    #[test]
+    fn dispatch_compositor_flow_end_to_end_across_tasks() {
+        // Desktop Phase 2, the whole relay through the REAL
+        // dispatcher and the REAL pool: the shell (pid 4)
+        // submits a 2x1 surface, the compositor (pid 6) takes
+        // over, reads it, and blits it to the framebuffer — the
+        // cross-task path the `rect` builtin + compositor loop
+        // run on the box, with the pid switch standing in for
+        // the task switch.
+        let mut dev = TestDevices::new(4);
+        let px: Vec<u8> = [0x00FF0000u32, 0x0000FF00]
+            .iter()
+            .flat_map(|w| w.to_le_bytes())
+            .collect();
+        let geom = rustos_syscall::pack_surface_geom(2, 3, 2, 1, 0);
+        assert_eq!(
+            dispatch(SYS_SURFACE_SUBMIT, 0, geom, px.as_ptr() as u64, &mut dev),
+            SyscallOutcome::Returned(1)
+        );
+        // The compositor takes over and reads the surface.
+        dev.pid = 6;
+        assert_eq!(
+            dispatch(SYS_FB_TAKEOVER, 0, 0, 0, &mut dev),
+            SyscallOutcome::Returned(0)
+        );
+        let mut buf = [0u8; SURFACE_HEADER_LEN + 8];
+        assert_eq!(
+            dispatch(
+                SYS_SURFACE_READ,
+                1,
+                buf.as_mut_ptr() as u64,
+                buf.len() as u64,
+                &mut dev
+            ),
+            SyscallOutcome::Returned(SURFACE_HEADER_LEN as i64 + 8)
+        );
+        // Blit the pixels (past the header) at the surface's
+        // geometry: they land in the fake framebuffer.
+        let packed = rustos_syscall::pack_blit_rect(2, 3, 2, 1);
+        assert_eq!(
+            dispatch(
+                SYS_FB_BLIT,
+                buf.as_ptr() as u64 + SURFACE_HEADER_LEN as u64,
+                8,
+                packed,
+                &mut dev
+            ),
+            SyscallOutcome::Returned(0)
+        );
+        assert_eq!(dev.fb[3 * 64 + 2], 0x00FF0000);
+        assert_eq!(dev.fb[3 * 64 + 3], 0x0000FF00);
+        // The shell can no longer blit (it is not the
+        // compositor) — but it can still submit.
+        dev.pid = 4;
+        assert_eq!(
+            dispatch(
+                SYS_FB_BLIT,
+                px.as_ptr() as u64,
+                px.len() as u64,
+                packed,
+                &mut dev
+            ),
+            SyscallOutcome::Returned(ERR_PERM)
+        );
+        assert_eq!(
+            dispatch(SYS_SURFACE_SUBMIT, 0, geom, px.as_ptr() as u64, &mut dev),
+            SyscallOutcome::Returned(2)
         );
     }
 
@@ -2447,6 +3432,238 @@ mod tests {
                 &mut dev,
             ),
             SyscallOutcome::Exited(0)
+        );
+    }
+
+    #[test]
+    fn input_poll_dispatch_delivers_one_event_then_eagain() {
+        // Desktop Phase 1: the staged events come out oldest
+        // first, one per call, and the queue empties to -EAGAIN
+        // (the shell's poll-then-yield loop). The return counts
+        // events (1), not bytes — and the buffer holds exactly
+        // one event's 12 bytes.
+        use rustos_syscall::{INPUT_KIND_KEYBOARD, INPUT_KIND_MOUSE};
+        let mut dev = TestDevices::new_user(3);
+        let key = InputEvent::new(INPUT_KIND_KEYBOARD, 1, 30, 1);
+        let rel = InputEvent::new(INPUT_KIND_MOUSE, 2, 0, -5);
+        dev.stage_input_event(key);
+        dev.stage_input_event(rel);
+        let mut buf = [0u8; INPUT_EVENT_LEN];
+        let ptr = buf.as_mut_ptr() as u64;
+        crate::userspace::register_user_region(ptr, ptr + buf.len() as u64);
+        assert_eq!(
+            dispatch(SYS_INPUT_POLL, ptr, buf.len() as u64, 0, &mut dev),
+            SyscallOutcome::Returned(1)
+        );
+        assert_eq!(InputEvent::from_bytes(&buf), key);
+        assert_eq!(
+            dispatch(SYS_INPUT_POLL, ptr, buf.len() as u64, 0, &mut dev),
+            SyscallOutcome::Returned(1)
+        );
+        assert_eq!(InputEvent::from_bytes(&buf), rel);
+        assert_eq!(
+            dispatch(SYS_INPUT_POLL, ptr, buf.len() as u64, 0, &mut dev),
+            SyscallOutcome::Returned(ERR_AGAIN)
+        );
+    }
+
+    #[test]
+    fn input_poll_dispatch_rejects_short_null_and_unmapped_buffers() {
+        let mut dev = TestDevices::new_user(3);
+        dev.stage_input_event(InputEvent::new(1, 1, 30, 1));
+        // Shorter than one event: -EINVAL, and the event stays
+        // queued for a well-sized call.
+        let mut small = [0u8; 8];
+        let ptr = small.as_mut_ptr() as u64;
+        crate::userspace::register_user_region(ptr, ptr + small.len() as u64);
+        assert_eq!(
+            dispatch(SYS_INPUT_POLL, ptr, small.len() as u64, 0, &mut dev),
+            SyscallOutcome::Returned(ERR_INVAL)
+        );
+        // Null pointer: -EFAULT.
+        assert_eq!(
+            dispatch(SYS_INPUT_POLL, 0, INPUT_EVENT_LEN as u64, 0, &mut dev),
+            SyscallOutcome::Returned(ERR_FAULT)
+        );
+        // Unmapped address (a ring-3 caller): -EFAULT, and the
+        // event is still queued.
+        assert_eq!(
+            dispatch(SYS_INPUT_POLL, 0x1234, INPUT_EVENT_LEN as u64, 0, &mut dev),
+            SyscallOutcome::Returned(ERR_FAULT)
+        );
+        // A well-sized call after the rejections delivers it.
+        let mut buf = [0u8; INPUT_EVENT_LEN];
+        let ptr = buf.as_mut_ptr() as u64;
+        crate::userspace::register_user_region(ptr, ptr + buf.len() as u64);
+        assert_eq!(
+            dispatch(SYS_INPUT_POLL, ptr, buf.len() as u64, 0, &mut dev),
+            SyscallOutcome::Returned(1)
+        );
+    }
+
+    #[test]
+    fn input_poll_round_trip_through_the_shared_dispatcher() {
+        // Desktop Phase 1, the Phase 3 shape: exactly what
+        // `trap::handle_ecall` does — read the number from `a7`
+        // and the args from `a0`–`a1` through the HAL `TrapFrame`
+        // trait, run the shared dispatcher, write the return
+        // value back into `a0` — with the `input_poll` call a
+        // userspace input loop makes: a7 = 1005, a0 = buf, a1 =
+        // len. `sepc` advances past the `ecall`, `a0` carries 1
+        // (one event delivered), and the buffer holds the event.
+        use crate::arch::riscv64_frame::{dispatch_trap, RiscvTrapFrame, TrapOutcome};
+        use rustos_hal::TrapFrame;
+        use rustos_syscall::INPUT_KIND_KEYBOARD;
+
+        let mut dev = TestDevices::new_user(3);
+        let ev = InputEvent::new(INPUT_KIND_KEYBOARD, 1, 30, 1);
+        dev.stage_input_event(ev);
+        let mut buf = [0u8; INPUT_EVENT_LEN];
+        let ptr = buf.as_mut_ptr() as u64;
+        crate::userspace::register_user_region(ptr, ptr + buf.len() as u64);
+
+        let mut frame = RiscvTrapFrame::new();
+        frame.sepc = 0x8100_4000;
+        frame.regs[17] = SYS_INPUT_POLL as usize; // a7
+        frame.regs[10] = ptr as usize; // a0
+        frame.regs[11] = INPUT_EVENT_LEN; // a1
+        assert_eq!(dispatch_trap(&mut frame, 8), TrapOutcome::Ecall);
+        assert_eq!(frame.sepc, 0x8100_4004, "sepc advances past the ecall");
+        let ret = match dispatch(
+            frame.syscall_number() as u64,
+            frame.syscall_arg(0) as u64,
+            frame.syscall_arg(1) as u64,
+            frame.syscall_arg(2) as u64,
+            &mut dev,
+        ) {
+            SyscallOutcome::Returned(ret) => ret,
+            other => panic!("input_poll must return a value, got {:?}", other),
+        };
+        frame.set_syscall_return(ret as usize);
+        assert_eq!(frame.regs[10], 1, "a0 carries the event count");
+        assert_eq!(InputEvent::from_bytes(&buf), ev);
+    }
+
+    #[test]
+    fn input_poll_default_is_enosys_without_an_input_device() {
+        // The trait's default body — what x86's `KernelDevices`
+        // (and riscv before `init_input`) answers: `-ENOSYS`,
+        // never fake success. A minimal devices impl that
+        // overrides nothing but the required methods pins it,
+        // so a backend without input devices compiles unchanged
+        // and answers honestly.
+        struct BareDevices;
+        impl SyscallDevices for BareDevices {
+            fn write_stdout(&mut self, bytes: &[u8]) -> usize {
+                bytes.len()
+            }
+            fn write_stderr(&mut self, bytes: &[u8]) -> usize {
+                bytes.len()
+            }
+            fn read_stdin(&mut self, _buf: &mut [u8]) -> Result<usize, i64> {
+                Err(ERR_AGAIN)
+            }
+            fn uptime_ms(&self) -> u64 {
+                0
+            }
+            fn current_pid(&self) -> u32 {
+                0
+            }
+            fn is_user_caller(&self) -> bool {
+                false
+            }
+            fn yield_now(&mut self) {}
+            fn ipc_send(&mut self, _dst: u32, _msg: &[u8]) -> Result<usize, i64> {
+                Err(ERR_NOSYS)
+            }
+            fn ipc_try_recv(&mut self, _buf: &mut [u8]) -> Result<usize, i64> {
+                Err(ERR_AGAIN)
+            }
+            fn ipc_block_and_switch(&mut self) {}
+            fn spawn(&mut self, _name: &str) -> Result<u32, i64> {
+                Err(ERR_NOSYS)
+            }
+            fn fs_open(&mut self, _path: &str, _flags: u64) -> Result<u64, i64> {
+                Err(ERR_NOENT)
+            }
+            fn fs_read(&mut self, _fd: u64, _buf: &mut [u8]) -> Result<usize, i64> {
+                Err(ERR_BADF)
+            }
+            fn fs_write(&mut self, _fd: u64, _buf: &[u8]) -> Result<usize, i64> {
+                Err(ERR_BADF)
+            }
+            fn fs_close(&mut self, _fd: u64) -> Result<(), i64> {
+                Err(ERR_BADF)
+            }
+        }
+        let mut dev = BareDevices;
+        let mut buf = [0u8; INPUT_EVENT_LEN];
+        assert_eq!(
+            dispatch(
+                SYS_INPUT_POLL,
+                buf.as_mut_ptr() as u64,
+                buf.len() as u64,
+                0,
+                &mut dev
+            ),
+            SyscallOutcome::Returned(ERR_NOSYS)
+        );
+    }
+
+    #[test]
+    fn focus_set_dispatch_is_enosys_without_routing() {
+        // Desktop Phase 3: the shared dispatcher's row exists,
+        // but the fake devices do not override the trait method
+        // (no input routing on the host) — so the default body
+        // answers `-ENOSYS`, never fake success. The real
+        // riscv devices override it (see
+        // `crate::arch::riscv64::syscall::RiscvDevices`); x86
+        // keeps the default.
+        let mut dev = TestDevices::new(3);
+        assert_eq!(
+            dispatch(SYS_FOCUS_SET, 5, 0, 0, &mut dev),
+            SyscallOutcome::Returned(ERR_NOSYS)
+        );
+        // Clearing (pid 0) is the same default — the row does
+        // not special-case it in the dispatcher.
+        assert_eq!(
+            dispatch(SYS_FOCUS_SET, 0, 0, 0, &mut dev),
+            SyscallOutcome::Returned(ERR_NOSYS)
+        );
+    }
+
+    #[test]
+    fn task_list_dispatch_validates_pointer_and_is_enosys_without_a_task_table() {
+        // Desktop Phase 3: the row exists, the fake devices do
+        // not override the trait method — so a well-formed call
+        // answers `-ENOSYS` from the default body, while the
+        // handler still validates the pointer first (a null
+        // buffer is `-EFAULT`, an over-long one `-EINVAL`,
+        // before any device is consulted).
+        let mut dev = TestDevices::new_user(3);
+        let mut buf = [0u8; 2 * TASK_INFO_LEN];
+        let ptr = buf.as_mut_ptr() as u64;
+        crate::userspace::register_user_region(ptr, ptr + buf.len() as u64);
+        assert_eq!(
+            dispatch(SYS_TASK_LIST, ptr, buf.len() as u64, 0, &mut dev),
+            SyscallOutcome::Returned(ERR_NOSYS)
+        );
+        // Null pointer: -EFAULT (the buffer is never touched).
+        assert_eq!(
+            dispatch(SYS_TASK_LIST, 0, buf.len() as u64, 0, &mut dev),
+            SyscallOutcome::Returned(ERR_FAULT)
+        );
+        // Over the 1 MiB cap: -EINVAL.
+        assert_eq!(
+            dispatch(SYS_TASK_LIST, ptr, (MAX_SYSCALL_LEN + 1) as u64, 0, &mut dev),
+            SyscallOutcome::Returned(ERR_INVAL)
+        );
+        // A zero-length call is well-formed (capacity 0) — it
+        // reaches the devices and answers the default -ENOSYS,
+        // never -EINVAL.
+        assert_eq!(
+            dispatch(SYS_TASK_LIST, ptr, 0, 0, &mut dev),
+            SyscallOutcome::Returned(ERR_NOSYS)
         );
     }
 }

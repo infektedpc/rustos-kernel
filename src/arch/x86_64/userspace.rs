@@ -112,6 +112,43 @@ pub const INIT_HEAP_BASE: u64 = 0x120_0000;
 /// One-past-the-end of init's whole address space.
 pub const INIT_ADDRESS_SPACE_END: u64 = INIT_HEAP_BASE + USER_HEAP_SIZE as u64;
 
+/// Base address of the compositor's code/data (its ELF link base).
+/// The compositor is the fourth program slot (Desktop Phase 2):
+/// its window sits directly above init's — code at 0x1400000,
+/// where init's stack top ends; heap at 0x1300000 (init's heap
+/// is 0x1200000–0x1210000, so 0x1300000 is the next free 64 KiB
+/// window above it). On x86 the compositor exits cleanly at
+/// startup (`fb_takeover` is `-ENOSYS` with no display), so the
+/// slot exists only to keep one SERVICES table working on both
+/// arches.
+pub const COMPOSITOR_CODE_BASE: u64 = 0x140_0000;
+/// Top (one-past-the-end) of the compositor's user stack.
+pub const COMPOSITOR_STACK_TOP: u64 = 0x180_0000;
+/// Base address of the compositor's heap region.
+pub const COMPOSITOR_HEAP_BASE: u64 = 0x130_0000;
+/// One-past-the-end of the compositor's whole address space.
+pub const COMPOSITOR_ADDRESS_SPACE_END: u64 = COMPOSITOR_HEAP_BASE + USER_HEAP_SIZE as u64;
+
+/// Base address of the terminal's code/data (its ELF link base).
+/// The terminal is the fifth program slot (Desktop Phase 3):
+/// its window sits directly above the compositor's — code at
+/// 0x1800000, where the compositor's stack top ends; heap at
+/// 0x1C00000, the first free 64 KiB window above the terminal's
+/// own stack top (the heap windows tile 0x100000 apart from
+/// 0x1000000, but 0x1400000–0x1C00000 is all code/stack windows
+/// — the compositor's and the terminal's — so no heap fits
+/// there). On x86 the terminal exits cleanly at startup (the
+/// first surface submit is `-ENOSYS` with no display), so the
+/// slot exists only to keep one SERVICES table working on both
+/// arches.
+pub const TERMINAL_CODE_BASE: u64 = 0x180_0000;
+/// Top (one-past-the-end) of the terminal's user stack.
+pub const TERMINAL_STACK_TOP: u64 = 0x1C0_0000;
+/// Base address of the terminal's heap region.
+pub const TERMINAL_HEAP_BASE: u64 = 0x1C0_0000;
+/// One-past-the-end of the terminal's whole address space.
+pub const TERMINAL_ADDRESS_SPACE_END: u64 = TERMINAL_HEAP_BASE + USER_HEAP_SIZE as u64;
+
 /// The address layout of one userspace program slot: where its
 /// code, stack, and heap live. Two programs share one page table
 /// (there are no per-process tables yet), so each slot needs its
@@ -165,6 +202,32 @@ pub const INIT_LAYOUT: UserLayout = UserLayout {
     stack_top: INIT_STACK_TOP,
     stack_size: USER_STACK_SIZE,
     heap_base: INIT_HEAP_BASE,
+    heap_size: USER_HEAP_SIZE,
+};
+
+/// The compositor slot (Desktop Phase 2): the next window up —
+/// code at 0x1400000, stack top 0x1800000, heap 0x1300000. No
+/// interval overlaps init's, the shell's, or hello's (see
+/// [`layouts_overlap`]).
+pub const COMPOSITOR_LAYOUT: UserLayout = UserLayout {
+    code_base: COMPOSITOR_CODE_BASE,
+    image_end: COMPOSITOR_STACK_TOP,
+    stack_top: COMPOSITOR_STACK_TOP,
+    stack_size: USER_STACK_SIZE,
+    heap_base: COMPOSITOR_HEAP_BASE,
+    heap_size: USER_HEAP_SIZE,
+};
+
+/// The terminal slot (Desktop Phase 3): the next window up —
+/// code at 0x1800000, stack top 0x1C00000, heap 0x1C00000. No
+/// interval overlaps the compositor's, init's, the shell's, or
+/// hello's (see [`layouts_overlap`]).
+pub const TERMINAL_LAYOUT: UserLayout = UserLayout {
+    code_base: TERMINAL_CODE_BASE,
+    image_end: TERMINAL_STACK_TOP,
+    stack_top: TERMINAL_STACK_TOP,
+    stack_size: USER_STACK_SIZE,
+    heap_base: TERMINAL_HEAP_BASE,
     heap_size: USER_HEAP_SIZE,
 };
 
@@ -226,6 +289,26 @@ pub static SH_ELF: &[u8] = &[];
 pub static INIT_ELF: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/init"));
 #[cfg(test)]
 pub static INIT_ELF: &[u8] = &[];
+
+/// The embedded compositor ELF (`rustos-compositor`), placed in
+/// `OUT_DIR` by `build.rs` (Desktop Phase 2). Same
+/// empty-placeholder rule as [`HELLO_ELF`]: a missing compositor
+/// boots without one, loudly — init's restart loop keeps trying
+/// it, so a missing binary is a boot-time log line, not a panic.
+#[cfg(not(test))]
+pub static COMPOSITOR_ELF: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/compositor"));
+#[cfg(test)]
+pub static COMPOSITOR_ELF: &[u8] = &[];
+
+/// The embedded terminal ELF (`rustos-terminal`), placed in
+/// `OUT_DIR` by `build.rs` (Desktop Phase 3). Same
+/// empty-placeholder rule as [`HELLO_ELF`]: a missing terminal
+/// boots without one, loudly — init's restart loop keeps trying
+/// it, so a missing binary is a boot-time log line, not a panic.
+#[cfg(not(test))]
+pub static TERMINAL_ELF: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/terminal"));
+#[cfg(test)]
+pub static TERMINAL_ELF: &[u8] = &[];
 
 /// Mapped user intervals, as (start, end) pairs, in the order the
 /// loader mapped them: ELF segments, the user stack, the user heap.
@@ -605,8 +688,12 @@ impl From<LoadError> for SpawnError {
 /// nothing (its children would belong to the first init). The
 /// table is the only place names map to programs, so a typo'd name
 /// is `-ESRCH`, never a wrong program.
-pub static SPAWN_PROGRAMS: &[(&str, &[u8], &UserLayout)] =
-    &[("hello", HELLO_ELF, &HELLO_LAYOUT), ("sh", SH_ELF, &SH_LAYOUT)];
+pub static SPAWN_PROGRAMS: &[(&str, &[u8], &UserLayout)] = &[
+    ("hello", HELLO_ELF, &HELLO_LAYOUT),
+    ("sh", SH_ELF, &SH_LAYOUT),
+    ("compositor", COMPOSITOR_ELF, &COMPOSITOR_LAYOUT),
+    ("terminal", TERMINAL_ELF, &TERMINAL_LAYOUT),
+];
 
 /// Look a program name up in [`SPAWN_PROGRAMS`]: the static name,
 /// its embedded ELF, and its slot layout. Pure, so host tests can
@@ -890,20 +977,96 @@ mod tests {
     }
 
     #[test]
+    fn compositor_slot_layout_is_sane_and_does_not_overlap_others() {
+        // The compositor slot (Desktop Phase 2): code where init's
+        // stack top ends, stack top a window above, heap above
+        // init's heap.
+        assert_eq!(COMPOSITOR_CODE_BASE, 0x140_0000);
+        assert_eq!(COMPOSITOR_STACK_TOP, 0x180_0000);
+        assert_eq!(COMPOSITOR_HEAP_BASE, 0x130_0000);
+        assert_eq!(COMPOSITOR_ADDRESS_SPACE_END, 0x131_0000);
+        assert_eq!(COMPOSITOR_LAYOUT.code_base, COMPOSITOR_CODE_BASE);
+        assert_eq!(COMPOSITOR_LAYOUT.image_end, COMPOSITOR_STACK_TOP);
+        assert_eq!(COMPOSITOR_LAYOUT.stack_top, COMPOSITOR_STACK_TOP);
+        assert_eq!(COMPOSITOR_LAYOUT.stack_size, USER_STACK_SIZE);
+        assert_eq!(COMPOSITOR_LAYOUT.heap_base, COMPOSITOR_HEAP_BASE);
+        assert_eq!(COMPOSITOR_LAYOUT.heap_size, USER_HEAP_SIZE);
+        // The compositor's initial rsp is 8 mod 16 with room for
+        // the StartInfo below its stack top, like the others'.
+        let rsp = COMPOSITOR_STACK_TOP - START_INFO_OFFSET;
+        assert_eq!(rsp, 0x017f_ffe8);
+        assert_eq!(rsp % 16, 8);
+        assert!(rsp + 16 <= COMPOSITOR_STACK_TOP);
+        // All four slots share one page table: no interval of one
+        // may overlap any interval of another.
+        assert!(!layouts_overlap(&COMPOSITOR_LAYOUT, &HELLO_LAYOUT));
+        assert!(!layouts_overlap(&HELLO_LAYOUT, &COMPOSITOR_LAYOUT));
+        assert!(!layouts_overlap(&COMPOSITOR_LAYOUT, &SH_LAYOUT));
+        assert!(!layouts_overlap(&SH_LAYOUT, &COMPOSITOR_LAYOUT));
+        assert!(!layouts_overlap(&COMPOSITOR_LAYOUT, &INIT_LAYOUT));
+        assert!(!layouts_overlap(&INIT_LAYOUT, &COMPOSITOR_LAYOUT));
+    }
+
+    #[test]
+    fn terminal_slot_layout_is_sane_and_does_not_overlap_others() {
+        // The terminal slot (Desktop Phase 3): code where the
+        // compositor's stack top ends, stack top a window above,
+        // heap above the terminal's own stack top (the heap
+        // windows below are all taken or under code windows).
+        assert_eq!(TERMINAL_CODE_BASE, 0x180_0000);
+        assert_eq!(TERMINAL_STACK_TOP, 0x1C0_0000);
+        assert_eq!(TERMINAL_HEAP_BASE, 0x1C0_0000);
+        assert_eq!(TERMINAL_ADDRESS_SPACE_END, 0x1C1_0000);
+        assert_eq!(TERMINAL_LAYOUT.code_base, TERMINAL_CODE_BASE);
+        assert_eq!(TERMINAL_LAYOUT.image_end, TERMINAL_STACK_TOP);
+        assert_eq!(TERMINAL_LAYOUT.stack_top, TERMINAL_STACK_TOP);
+        assert_eq!(TERMINAL_LAYOUT.stack_size, USER_STACK_SIZE);
+        assert_eq!(TERMINAL_LAYOUT.heap_base, TERMINAL_HEAP_BASE);
+        assert_eq!(TERMINAL_LAYOUT.heap_size, USER_HEAP_SIZE);
+        // The terminal's initial rsp is 8 mod 16 with room for
+        // the StartInfo below its stack top, like the others'.
+        let rsp = TERMINAL_STACK_TOP - START_INFO_OFFSET;
+        assert_eq!(rsp, 0x01bf_ffe8);
+        assert_eq!(rsp % 16, 8);
+        assert!(rsp + 16 <= TERMINAL_STACK_TOP);
+        // All five slots share one page table: no interval of one
+        // may overlap any interval of another.
+        assert!(!layouts_overlap(&TERMINAL_LAYOUT, &HELLO_LAYOUT));
+        assert!(!layouts_overlap(&HELLO_LAYOUT, &TERMINAL_LAYOUT));
+        assert!(!layouts_overlap(&TERMINAL_LAYOUT, &SH_LAYOUT));
+        assert!(!layouts_overlap(&SH_LAYOUT, &TERMINAL_LAYOUT));
+        assert!(!layouts_overlap(&TERMINAL_LAYOUT, &INIT_LAYOUT));
+        assert!(!layouts_overlap(&INIT_LAYOUT, &TERMINAL_LAYOUT));
+        assert!(!layouts_overlap(&TERMINAL_LAYOUT, &COMPOSITOR_LAYOUT));
+        assert!(!layouts_overlap(&COMPOSITOR_LAYOUT, &TERMINAL_LAYOUT));
+    }
+
+    #[test]
     fn lookup_program_finds_hello_and_sh_but_not_init_or_unknown() {
-        // The spawn table is exactly hello + sh, in that order:
-        // init is loaded at boot by kernel_main and never spawned,
-        // and a typo'd name must resolve to nothing (the syscall
-        // turns that into -ESRCH), never to the wrong program.
-        assert_eq!(SPAWN_PROGRAMS.len(), 2);
+        // The spawn table is exactly hello + sh + compositor +
+        // terminal, in that order: init is loaded at boot by
+        // kernel_main and never spawned, and a typo'd name must
+        // resolve to nothing (the syscall turns that into
+        // -ESRCH), never to the wrong program.
+        assert_eq!(SPAWN_PROGRAMS.len(), 4);
         assert_eq!(SPAWN_PROGRAMS[0].0, "hello");
         assert_eq!(SPAWN_PROGRAMS[1].0, "sh");
+        assert_eq!(SPAWN_PROGRAMS[2].0, "compositor");
+        assert_eq!(SPAWN_PROGRAMS[3].0, "terminal");
         let (name, _elf, layout) = lookup_program("hello").expect("hello is spawnable");
         assert_eq!(name, "hello");
         assert_eq!(layout.code_base, USER_CODE_BASE);
         let (name, _elf, layout) = lookup_program("sh").expect("sh is spawnable");
         assert_eq!(name, "sh");
         assert_eq!(layout.code_base, SH_CODE_BASE);
+        let (name, _elf, layout) =
+            lookup_program("compositor").expect("compositor is spawnable");
+        assert_eq!(name, "compositor");
+        assert_eq!(layout.code_base, COMPOSITOR_CODE_BASE);
+        let (name, _elf, layout) =
+            lookup_program("terminal").expect("terminal is spawnable");
+        assert_eq!(name, "terminal");
+        assert_eq!(layout.code_base, TERMINAL_CODE_BASE);
         assert!(lookup_program("init").is_none());
         assert!(lookup_program("hell").is_none());
         assert!(lookup_program("").is_none());

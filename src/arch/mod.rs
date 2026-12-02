@@ -62,3 +62,6 @@ pub mod riscv64_smp;
 #[cfg(all(test, not(target_arch = "riscv64")))]
 #[path = "riscv64/timer.rs"]
 pub mod riscv64_timer;
+#[cfg(all(test, not(target_arch = "riscv64")))]
+#[path = "riscv64/virtio_input.rs"]
+pub mod riscv64_virtio_input;

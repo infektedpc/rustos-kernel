@@ -42,7 +42,8 @@
 //! Bring-up order (each step's boot lines localize a failure):
 //! interrupts off → `SUM` set → hello lines → heap → `stvec` →
 //! PLIC → timer (arm first) → tasks → MMU LAST (bracketed lines)
-//! → mount disk → fs self-test → GPU display → net → load init
+//! → mount disk → fs self-test → GPU display → net → input
+//! (virtio-input keyboard/mouse, Desktop Phase 1) → load init
 //! (interrupts off) → start secondaries (SMP) → interrupts on → idle loop.
 //! The MMU is last because a bad mapping looks like a trap or
 //! timer failure if it lands earlier; hello loads after it because
@@ -332,6 +333,34 @@ pub extern "C" fn riscv_kernel_main(hart_id: usize, dtb_ptr: usize) -> ! {
                 }
                 Err(e) => {
                     riscv_println!("net: no network ({:?}); ping will be -ENOSYS", e);
+                }
+            }
+
+            // Input (Desktop Phase 1): the virtio-input
+            // keyboard / mouse over virtio-mmio (device ID 18),
+            // found by probing every DTB virtio slot — one slot
+            // is one device, so a keyboard and a mouse are two
+            // devices, two IRQs, one shared event ring. After
+            // the net (the input lines should render on the
+            // display too) and before init loads (the shell's
+            // input loop needs the ring live before it starts
+            // polling). A failed init is a boot line, never a
+            // panic: the kernel boots serial-only, exactly as
+            // Phases 1–5 did, and `input_poll` answers -EAGAIN
+            // on an empty ring either way.
+            let input_infos = super::virtio_input::init_input(&virtio_slots[..virtio_count]);
+            if input_infos.is_empty() {
+                riscv_println!(
+                    "input: no input device (no virtio-input slot); serial-only input"
+                );
+            } else {
+                for info in &input_infos {
+                    riscv_println!(
+                        "input: virtio-input {} slot {} (irq {})",
+                        super::virtio_input::kind_name(info.kind),
+                        info.slot,
+                        info.irq
+                    );
                 }
             }
 

@@ -13,7 +13,10 @@
 //! the shared `crate::fs` module (Phase 5 — the VirtIO-blk disk
 //! is the writable root fs, same contract as x86 Batch 15), and
 //! the task operations go through the riscv task state
-//! (`crate::interrupts`).
+//! (`crate::interrupts`). The input events go through the
+//! virtio-input ring (Desktop Phase 1 — `input_poll`, non-
+//! blocking, `-EAGAIN` when empty, raw evdev triples with a
+//! kind tag; see `super::virtio_input`).
 //!
 //! The entry ([`riscv_syscall_entry`]) mirrors the x86
 //! `rustos_syscall_entry` exactly: `Returned` goes back in `a0`,
@@ -28,7 +31,7 @@ use super::console;
 use super::interrupts;
 use crate::riscv_println;
 use crate::syscall::{
-    SyscallDevices, SyscallOutcome, ERR_BADF, ERR_MFILE, KERNEL_PID,
+    SyscallDevices, SyscallOutcome, ERR_BADF, ERR_MFILE, ERR_PERM, ERR_SRCH, KERNEL_PID,
 };
 
 /// The riscv64 device set: the SBI/UART console, the riscv task
@@ -190,6 +193,154 @@ impl SyscallDevices for RiscvDevices {
             r if r >= 0 => Ok(r as u64),
             e => Err(e),
         }
+    }
+
+    fn input_try_poll(&mut self, buf: &mut [u8]) -> Result<usize, i64> {
+        // Desktop Phase 1: pop one queued input event out of the
+        // kernel ring the trap handler fills
+        // (`virtio_input::poll_input_event_routed`) into the first
+        // 12 bytes of `buf` — the handler already checked that
+        // `buf` holds at least one `InputEvent`, so the short
+        // case below is belt-and-braces for a direct trait
+        // caller. `Ok(1)` is one event delivered (the return
+        // counts events, not bytes); `Err(-EAGAIN)` is an empty
+        // ring — or a ring holding nothing THIS caller may take
+        // (Desktop Phase 3 routing: a keyboard event for another
+        // pid, or a mouse event for the compositor, stays queued
+        // — the pop never consumes another task's input). x86
+        // never overrides this: the trait default answers
+        // `-ENOSYS` there.
+        use rustos_syscall::{ERR_INVAL, INPUT_EVENT_LEN};
+        // The length check runs before the pop: a short buffer
+        // must not swallow the event the pop would deliver.
+        let Some(slot) = buf.get_mut(..INPUT_EVENT_LEN) else {
+            return Err(ERR_INVAL);
+        };
+        let mut out = [0u8; INPUT_EVENT_LEN];
+        let n = super::virtio_input::poll_input_event_routed(&mut out, self.current_pid())?;
+        slot.copy_from_slice(&out);
+        Ok(n)
+    }
+
+    fn focus_set(&mut self, pid: u64) -> Result<(), i64> {
+        // Desktop Phase 3: `pid == 0` clears the focus (back to
+        // legacy any-poller keyboard delivery); any other pid
+        // must be a live task (`-ESRCH` otherwise — a focus that
+        // points at nothing is never stored). x86 never overrides
+        // this: the trait default answers `-ENOSYS` there.
+        if pid == 0 {
+            super::virtio_input::clear_focus();
+            return Ok(());
+        }
+        let pid = u32::try_from(pid).map_err(|_| ERR_SRCH)?;
+        if !super::virtio_input::is_live_pid(pid) {
+            return Err(ERR_SRCH);
+        }
+        super::virtio_input::set_focus(pid);
+        Ok(())
+    }
+
+    fn task_list(&mut self, buf: &mut [u8]) -> Result<usize, i64> {
+        // Desktop Phase 3: fill `buf` with `TaskInfo` entries
+        // (one per live userspace task, pid order) — the
+        // compositor's panel list. A buffer holding no whole
+        // entry returns `Ok(0)`, never an error. Kernel tasks
+        // (idle, workers) are not listed. The scheduler lock is
+        // the only lock taken (the syscall runs with interrupts
+        // off, so the timer cannot interleave on it). x86 never
+        // overrides this: the trait default answers `-ENOSYS`.
+        use rustos_scheduler::TaskState;
+        use rustos_syscall::{TaskInfo, TASK_INFO_LEN};
+        let capacity = buf.len() / TASK_INFO_LEN;
+        if capacity == 0 {
+            return Ok(0);
+        }
+        let tasks = super::tasks::scheduler_for(0).lock();
+        let mut n = 0usize;
+        for task in tasks.tasks() {
+            if n >= capacity {
+                break;
+            }
+            if !task.is_user || task.state == TaskState::Terminated {
+                continue;
+            }
+            let info = TaskInfo::from_pid_name(task.id.0, task.name);
+            let slot = &mut buf[n * TASK_INFO_LEN..(n + 1) * TASK_INFO_LEN];
+            slot.copy_from_slice(&info.to_bytes());
+            n += 1;
+        }
+        Ok(n)
+    }
+
+    fn fb_takeover(&mut self) -> Result<u64, i64> {
+        // Desktop Phase 2: register this task as the compositor
+        // (`gpu::take_over`) — after this the kernel stops
+        // mirroring console prints to the display (the display
+        // keeps the last mirrored frame until the compositor's
+        // first blit clears it), and only this task may `fb_blit`
+        // / `surface_read`. Idempotent for the owner (an init
+        // restart re-registers cleanly); a second caller is
+        // `-EBUSY`. x86 never overrides this: the trait default
+        // answers `-ENOSYS` there.
+        super::gpu::take_over(self.current_pid())?;
+        Ok(0)
+    }
+
+    fn fb_blit(&mut self, pixels: &[u8], x: u32, y: u32, w: u32, h: u32) -> Result<u64, i64> {
+        // Desktop Phase 2: compositor-only — the gate lives here,
+        // not in `gpu::blit` (which does not know the caller).
+        // The handler validated the buffer and the geometry; the
+        // blit copies the rect into the kernel framebuffer and
+        // flushes it (or `-EAGAIN` when the GPU lock is busy —
+        // the compositor retries next frame). x86 never overrides
+        // this: the trait default answers `-ENOSYS` there.
+        if !super::gpu::is_compositor(self.current_pid()) {
+            return Err(ERR_PERM);
+        }
+        super::gpu::blit(pixels, x, y, w, h)?;
+        Ok(0)
+    }
+
+    fn surface_submit(
+        &mut self,
+        id: u64,
+        x: u32,
+        y: u32,
+        w: u32,
+        h: u32,
+        z: u32,
+        pixels: &[u8],
+    ) -> Result<u64, i64> {
+        // Desktop Phase 2: into the kernel relay pool
+        // (`crate::surfaces`), owned by the submitting pid. The
+        // id travels as u64 (the register), the pool holds u32s —
+        // an id past u32 is no surface at all (`-ESRCH`, never a
+        // truncation). x86 never overrides this: the trait
+        // default answers `-ENOSYS` there.
+        let id = u32::try_from(id).map_err(|_| ERR_SRCH)?;
+        Ok(crate::surfaces::submit(self.current_pid(), id, x, y, w, h, z, pixels)? as u64)
+    }
+
+    fn surface_destroy(&mut self, id: u64) -> Result<u64, i64> {
+        // Desktop Phase 2: out of the relay pool — the caller's
+        // own surface only (the pool enforces it). x86 never
+        // overrides this: the trait default answers `-ENOSYS`.
+        let id = u32::try_from(id).map_err(|_| ERR_SRCH)?;
+        crate::surfaces::destroy(self.current_pid(), id)?;
+        Ok(0)
+    }
+
+    fn surface_read(&mut self, id: u64, buf: &mut [u8]) -> Result<usize, i64> {
+        // Desktop Phase 2: compositor-only — the gate lives here,
+        // not in the pool (which does not know who the
+        // compositor is). A zero-length `buf` probes for the total
+        // size. x86 never overrides this: the trait default
+        // answers `-ENOSYS` there.
+        if !super::gpu::is_compositor(self.current_pid()) {
+            return Err(ERR_PERM);
+        }
+        let id = u32::try_from(id).map_err(|_| ERR_SRCH)?;
+        crate::surfaces::read(id, buf)
     }
 }
 

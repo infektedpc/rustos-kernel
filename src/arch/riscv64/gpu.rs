@@ -60,7 +60,9 @@
 use rustos_fb::{FrameBufferInfo as FbInfo, Framebuffer, PixelFormat as FbPixelFormat};
 use rustos_storage::ahci::Mmio;
 use rustos_storage::{GpuError, VirtioGpu, VirtioMmio, VIRTIO_DEV_GPU};
+use rustos_syscall::{ERR_AGAIN, ERR_INVAL, ERR_NOSYS};
 use rustos_tty::Terminal;
+use core::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 use spin::Mutex;
 
 /// What [`init_gpu`] established about the display.
@@ -186,6 +188,73 @@ static GPU: Mutex<Option<VirtioGpu<GpuMmio>>> = Mutex::new(None);
 /// [`init_gpu`] has run.
 static GPU_TERM: Mutex<Option<Terminal>> = Mutex::new(None);
 
+/// The registered compositor's pid (Desktop Phase 2): 0 while no
+/// compositor has taken over. One atomic, not a flag plus a pid:
+/// `take_over`'s compare-exchange on this single word is the
+/// whole registration — no window where the flag is set but the
+/// pid is not, so a second caller can never observe a half-taken
+/// display. The exit path clears it with the same word (see
+/// [`release_if_compositor`]).
+static COMPOSITOR_PID: AtomicU32 = AtomicU32::new(0);
+/// The guest framebuffer's address, once [`init_gpu`] has run —
+/// what [`blit`] writes through (the terminal owns the same
+/// pointer through its `Framebuffer`; after takeover the mirror
+/// is off, so the blit is the only writer). 0 while uninitialised.
+static FB_PTR: AtomicUsize = AtomicUsize::new(0);
+/// The display width, once [`init_gpu`] has run (see [`FB_PTR`]).
+static FB_WIDTH: AtomicU32 = AtomicU32::new(0);
+/// The display height, once [`init_gpu`] has run (see [`FB_PTR`]).
+static FB_HEIGHT: AtomicU32 = AtomicU32::new(0);
+
+/// True when a compositor has taken over the display.
+pub fn taken_over() -> bool {
+    COMPOSITOR_PID.load(Ordering::SeqCst) != 0
+}
+
+/// True when `pid` is the registered compositor.
+pub fn is_compositor(pid: u32) -> bool {
+    pid != 0 && COMPOSITOR_PID.load(Ordering::SeqCst) == pid
+}
+
+/// The registered compositor's pid, or 0 while no compositor has
+/// taken over (Desktop Phase 3 — input routing needs the value,
+/// not just the predicate: mouse events go to this pid once one
+/// exists, keyboard events never go to it).
+pub fn compositor_pid() -> u32 {
+    COMPOSITOR_PID.load(Ordering::SeqCst)
+}
+
+/// Register `pid` as the compositor (Desktop Phase 2): after
+/// this the kernel stops mirroring console prints to the display
+/// (see [`mirror`]) and only `pid` may `fb_blit` /
+/// `surface_read`. Idempotent for the registered compositor
+/// (re-takeover after an init restart returns success); a second
+/// caller gets `-EBUSY`. The compare-exchange is the whole
+/// registration — no lock, no window (see [`COMPOSITOR_PID`]).
+pub fn take_over(pid: u32) -> Result<(), i64> {
+    use rustos_syscall::ERR_BUSY;
+    if pid == 0 {
+        return Err(ERR_INVAL);
+    }
+    match COMPOSITOR_PID.compare_exchange(0, pid, Ordering::SeqCst, Ordering::SeqCst) {
+        Ok(_) => Ok(()),
+        Err(current) if current == pid => Ok(()),
+        Err(_) => Err(ERR_BUSY),
+    }
+}
+
+/// Release the takeover when the compositor exits: if `pid` is
+/// the registered compositor, the display goes back to the
+/// console mirror (the terminal still holds the last frame, so
+/// new prints mirror again from the next line). Called from the
+/// task-exit path — the single funnel for exits and fault-kills —
+/// so a dead compositor can never hold the display forever, and
+/// a restarted compositor (a new pid) can take over again. A
+/// no-op for any other pid.
+pub fn release_if_compositor(pid: u32) {
+    let _ = COMPOSITOR_PID.compare_exchange(pid, 0, Ordering::SeqCst, Ordering::SeqCst);
+}
+
 /// Whether the GPU console is initialised.
 pub fn available() -> bool {
     GPU_TERM.lock().is_some()
@@ -259,6 +328,13 @@ pub fn init_gpu(slots: &[(usize, u32)]) -> Result<GpuInit, GpuInitError> {
     let (cols, rows) = (term.cols(), term.rows());
     *GPU_TERM.lock() = Some(term);
     *GPU.lock() = Some(gpu);
+    // Desktop Phase 2: the blit path writes through this pointer
+    // (see `FB_PTR`) — record it and the geometry now, while the
+    // driver is in hand, so `blit` never needs the GPU lock just
+    // to learn the address.
+    FB_PTR.store(addr, Ordering::SeqCst);
+    FB_WIDTH.store(width, Ordering::SeqCst);
+    FB_HEIGHT.store(height, Ordering::SeqCst);
     Ok(GpuInit {
         width,
         height,
@@ -272,13 +348,20 @@ pub fn init_gpu(slots: &[(usize, u32)]) -> Result<GpuInit, GpuInitError> {
 }
 
 /// Mirror `bytes` onto the display, if the GPU console is up.
-/// No-op while it is not, and no-op when either lock is busy
-/// (see the module docs: the display is a best-effort mirror,
-/// the serial log is authoritative). Never prints, never panics,
-/// never blocks — it is called from the console itself. A flush
-/// that finds the GPU lock busy is skipped; the next mirror
-/// call flushes the whole screen, so the missed bytes catch up.
+/// No-op while it is not, no-op once the compositor has taken
+/// over (Desktop Phase 2 — the display is the compositor's from
+/// then on; serial stays the log channel, and the shell's stdout
+/// still reaches it through `write_console`), and no-op when
+/// either lock is busy (see the module docs: the display is a
+/// best-effort mirror, the serial log is authoritative). Never
+/// prints, never panics, never blocks — it is called from the
+/// console itself. A flush that finds the GPU lock busy is
+/// skipped; the next mirror call flushes the whole screen, so
+/// the missed bytes catch up.
 pub fn mirror(bytes: &[u8]) {
+    if taken_over() {
+        return;
+    }
     if let Some(mut guard) = GPU_TERM.try_lock() {
         if let Some(term) = guard.as_mut() {
             term.write_bytes(bytes);
@@ -301,9 +384,17 @@ pub fn mirror(bytes: &[u8]) {
 
 /// Snapshot the console for the serial log: geometry, glyphs
 /// drawn, lit pixels, and a checksum of the pixel buffer.
-/// `None` while the console is uninitialised, or when the lock
-/// is busy (the caller prints the uptime line without it then).
+/// `None` while the console is uninitialised, when the lock is
+/// busy (the caller prints the uptime line without it then), or
+/// once the compositor has taken over (Desktop Phase 2 — the
+/// console checksum is frozen at the last mirrored frame, and
+/// reporting it as live would lie about a display the kernel no
+/// longer draws; the idle loop's uptime line already handles
+/// `None`).
 pub fn stats() -> Option<GpuStats> {
+    if taken_over() {
+        return None;
+    }
     let guard = GPU_TERM.try_lock()?;
     let term = guard.as_ref()?;
     Some(GpuStats {
@@ -315,6 +406,88 @@ pub fn stats() -> Option<GpuStats> {
         lit_pixels: term.lit_pixels(),
         checksum: term.checksum(),
     })
+}
+
+/// Copy a row-major Bgr rect (`src`, `w*h*4` bytes, caller
+/// stride == `w`) into a flat `u32` framebuffer slice of
+/// `dst_width` pixels per line, at (`x`, `y`). Pure — host-tested
+/// below, and the copy half of [`blit`] (which adds the lock and
+/// the flush). Out-of-screen rects, zero sizes, and short source
+/// buffers are `-EINVAL`, never a partial copy: the caller (the
+/// dispatcher handler) validates first, so this is belt-and-
+/// braces, and the check runs before any byte is written.
+pub fn copy_rect_into(
+    dst: &mut [u32],
+    dst_width: usize,
+    src: &[u8],
+    x: usize,
+    y: usize,
+    w: usize,
+    h: usize,
+) -> Result<(), i64> {
+    if w == 0 || h == 0 {
+        return Err(ERR_INVAL);
+    }
+    if src.len() < w * h * 4 {
+        return Err(ERR_INVAL);
+    }
+    let dst_height = dst.len() / dst_width.max(1);
+    if x + w > dst_width || y + h > dst_height {
+        return Err(ERR_INVAL);
+    }
+    for row in 0..h {
+        let src_row = &src[row * w * 4..(row + 1) * w * 4];
+        let dst_off = (y + row) * dst_width + x;
+        let dst_row = &mut dst[dst_off..dst_off + w];
+        for (i, chunk) in src_row.chunks_exact(4).enumerate() {
+            dst_row[i] = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+        }
+    }
+    Ok(())
+}
+
+/// Blit a Bgr rect into the kernel framebuffer at (`x`, `y`) and
+/// flush that rect to the display (Desktop Phase 2): the
+/// compositor's `fb_blit`, after the devices layer checked it is
+/// the compositor. `pixels` holds exactly `w*h*4` bytes (the
+/// handler validated the length). No GPU yet is `-ENOSYS`; an
+/// out-of-screen rect is `-EINVAL`; a busy GPU lock is `-EAGAIN`
+/// — the compositor retries next frame (its damage is still
+/// tracked, so the rect is not lost). The lock is `try_lock`,
+/// never a spin: a worker holding it with interrupts on can be
+/// preempted by a tick, and the blit runs with interrupts off —
+/// spinning on it would wedge exactly like the Batch 8 terminal
+/// lock (see the module docs). After takeover the blit is the
+/// only GPU-lock user (the mirror is off), so the busy case is
+/// only the takeover transition itself.
+pub fn blit(pixels: &[u8], x: u32, y: u32, w: u32, h: u32) -> Result<(), i64> {
+    let ptr = FB_PTR.load(Ordering::SeqCst);
+    if ptr == 0 {
+        return Err(ERR_NOSYS);
+    }
+    let (width, height) = (
+        FB_WIDTH.load(Ordering::SeqCst) as usize,
+        FB_HEIGHT.load(Ordering::SeqCst) as usize,
+    );
+    if (x as usize) + (w as usize) > width || (y as usize) + (h as usize) > height {
+        return Err(ERR_INVAL);
+    }
+    let Some(mut guard) = GPU.try_lock() else {
+        return Err(ERR_AGAIN);
+    };
+    let Some(gpu) = guard.as_mut() else {
+        return Err(ERR_NOSYS);
+    };
+    // SAFETY: `ptr` is the driver's framebuffer (see `FB_PTR`),
+    // `width*height` u32s, unaliased by any other live reference
+    // while the GPU lock is held — the terminal is the only other
+    // writer, and the mirror is off after takeover.
+    let fb = unsafe { core::slice::from_raw_parts_mut(ptr as *mut u32, width * height) };
+    copy_rect_into(fb, width, pixels, x as usize, y as usize, w as usize, h as usize)?;
+    // A failed flush leaves the display stale; the compositor's
+    // damage is still tracked, so the next frame retries it.
+    let _ = gpu.flush(x, y, w, h);
+    Ok(())
 }
 
 /// The display geometry as `(width, height)` for tests: the
@@ -378,6 +551,108 @@ mod tests {
     #[test]
     fn fallback_geometry_is_1024x768() {
         assert_eq!(fallback_geometry(), (1024, 768));
+    }
+
+    #[test]
+    fn takeover_is_single_owner_and_idempotent() {
+        // Desktop Phase 2: one compositor at a time, and the
+        // registered compositor re-taking over is success, not
+        // -EBUSY. One test, end to end, so the static is never
+        // left taken and no parallel test can observe it
+        // half-way: the sequence below restores the free state.
+        assert!(!taken_over());
+        assert!(!is_compositor(6));
+        assert_eq!(take_over(6), Ok(()));
+        assert!(taken_over());
+        assert!(is_compositor(6));
+        assert!(!is_compositor(7));
+        // Idempotent for the owner.
+        assert_eq!(take_over(6), Ok(()));
+        // A second caller is -EBUSY.
+        assert_eq!(take_over(7), Err(rustos_syscall::ERR_BUSY));
+        assert!(is_compositor(6));
+        // Releasing as the wrong pid is a no-op.
+        release_if_compositor(7);
+        assert!(taken_over());
+        // Releasing as the owner frees the display, and a new
+        // pid can take over (the init-restart path).
+        release_if_compositor(6);
+        assert!(!taken_over());
+        assert_eq!(take_over(7), Ok(()));
+        assert!(is_compositor(7));
+        release_if_compositor(7);
+        assert!(!taken_over());
+        // Pid 0 can never take over (it is the kernel itself).
+        assert_eq!(take_over(0), Err(rustos_syscall::ERR_INVAL));
+        assert!(!taken_over());
+        // stats() is None while taken over (the frozen console
+        // checksum must not be reported as live) — and None on
+        // the host anyway (no GPU), so this only pins the
+        // takeover half: take over, stats is None, release.
+        assert_eq!(take_over(6), Ok(()));
+        assert!(stats().is_none());
+        release_if_compositor(6);
+        assert!(stats().is_none(), "no GPU on the host");
+    }
+
+    #[test]
+    fn copy_rect_into_draws_exact_pixels() {
+        // Desktop Phase 2: the blit's copy half, pure — a 4x3
+        // framebuffer, a 2x2 rect at (1, 1), every pixel exact.
+        let mut fb = [0u32; 12];
+        let src: Vec<u8> = [0x11u32, 0x22, 0x33, 0x44]
+            .iter()
+            .flat_map(|w| w.to_le_bytes())
+            .collect();
+        assert_eq!(copy_rect_into(&mut fb, 4, &src, 1, 1, 2, 2), Ok(()));
+        // Rows 0 and 3 untouched; the rect sits at (1,1)-(2,2).
+        assert_eq!(fb[0..4], [0, 0, 0, 0]);
+        assert_eq!(fb[4..8], [0, 0x11, 0x22, 0]);
+        assert_eq!(fb[8..12], [0, 0x33, 0x44, 0]);
+        // A full-width row copies contiguously.
+        let mut fb = [0u32; 8];
+        let src: Vec<u8> = [1u32, 2, 3, 4]
+            .iter()
+            .flat_map(|w| w.to_le_bytes())
+            .collect();
+        assert_eq!(copy_rect_into(&mut fb, 4, &src, 0, 1, 4, 1), Ok(()));
+        assert_eq!(fb, [0, 0, 0, 0, 1, 2, 3, 4]);
+    }
+
+    #[test]
+    fn copy_rect_into_rejects_bad_rects_without_writing() {
+        let mut fb = [0u32; 12];
+        let src = [0u8; 16];
+        // Out of screen (right, bottom), zero size, short source.
+        assert_eq!(
+            copy_rect_into(&mut fb, 4, &src, 3, 0, 2, 2),
+            Err(rustos_syscall::ERR_INVAL)
+        );
+        assert_eq!(
+            copy_rect_into(&mut fb, 4, &src, 0, 2, 2, 2),
+            Err(rustos_syscall::ERR_INVAL)
+        );
+        assert_eq!(
+            copy_rect_into(&mut fb, 4, &src, 0, 0, 0, 2),
+            Err(rustos_syscall::ERR_INVAL)
+        );
+        assert_eq!(
+            copy_rect_into(&mut fb, 4, &src, 0, 0, 2, 0),
+            Err(rustos_syscall::ERR_INVAL)
+        );
+        assert_eq!(
+            copy_rect_into(&mut fb, 4, &src[..8], 0, 0, 2, 2),
+            Err(rustos_syscall::ERR_INVAL)
+        );
+        assert_eq!(fb, [0u32; 12], "nothing was written");
+    }
+
+    #[test]
+    fn blit_without_init_is_enosys() {
+        // No GPU initialised on the host: the blit has no
+        // framebuffer to write through.
+        let px = [0u8; 16];
+        assert_eq!(blit(&px, 0, 0, 2, 2), Err(rustos_syscall::ERR_NOSYS));
     }
 
     #[test]

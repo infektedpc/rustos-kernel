@@ -103,6 +103,8 @@ pub mod fs;
 #[cfg(any(target_arch = "x86_64", target_arch = "riscv64"))]
 pub mod ipc;
 #[cfg(any(target_arch = "x86_64", target_arch = "riscv64"))]
+pub mod surfaces;
+#[cfg(any(target_arch = "x86_64", target_arch = "riscv64"))]
 pub mod syscall;
 #[cfg(target_arch = "x86_64")]
 pub mod tasks;

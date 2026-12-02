@@ -16,6 +16,9 @@
 //!   or the timer wedges the moment the handler suspends).
 //! * **External (cause 11):** PLIC claim/complete; UART0 (IRQ 10)
 //!   drains RX (a keypress echoes — the external path, live).
+//!   A virtio-input IRQ (Desktop Phase 1) acks + drains its
+//!   device's events into the kernel input ring, bounded and
+//!   silent (see `virtio_input::handle_input_irq`).
 //!   Hart-0-only (Phase 8): only hart 0 enables `SEIE`, so only
 //!   hart 0 can ever take an external interrupt — a secondary
 //!   hart that somehow lands here refuses to touch the PLIC
@@ -163,6 +166,19 @@ pub fn init_plic(base: usize) {
     console::enable_rx_interrupt();
 }
 
+/// Enable one more PLIC IRQ on hart 0's S-mode context (Desktop
+/// Phase 1): the virtio-input bring-up calls this for each live
+/// input device's IRQ, after the device is installed — so an IRQ
+/// can never fire for a device the handler does not know — and
+/// before interrupts go on, so the enable cannot race a trap.
+/// A no-op when the PLIC is not installed yet (it always is by
+/// the time a device comes up — `init_plic` runs first).
+pub fn enable_plic_irq(irq: u32) {
+    if let Some(plic) = PLIC.lock().as_mut() {
+        plic.enable_irq(irq);
+    }
+}
+
 /// Read `scause` (the trap cause: bit 63 = interrupt, low bits =
 /// the cause code).
 fn read_scause() -> usize {
@@ -285,8 +301,11 @@ fn handle_timer() {
 
 /// One external interrupt: claim until the PLIC says none, handle
 /// each line, complete each line. UART0 drains RX (a keypress
-/// echoes); any other line is reported and completed (a line that
-/// is claimed and never completed stays in-service and never fires
+/// echoes); a virtio-input IRQ (Desktop Phase 1) acks + drains
+/// its device's events into the kernel input ring (bounded, no
+/// print, no allocation — see `virtio_input::handle_input_irq`);
+/// any other line is reported and completed (a line that is
+/// claimed and never completed stays in-service and never fires
 /// again, so completing the unexpected is load-bearing, not
 /// polite).
 ///
@@ -313,6 +332,7 @@ fn handle_external() {
             IRQ_UART0 => {
                 let _ = console::drain_rx();
             }
+            other if super::virtio_input::handle_input_irq(other) => {}
             other => {
                 riscv_println!("riscv: PLIC unexpected irq {}", other);
             }

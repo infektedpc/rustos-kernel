@@ -79,7 +79,7 @@ use super::regions::UserRegions;
 /// The userspace address plan, re-exported so the boot code reads
 /// the layouts from the loader, the way the x86 boot code reads
 /// them from `userspace`.
-pub use super::layout::{HELLO_LAYOUT, INIT_LAYOUT, SH_LAYOUT};
+pub use super::layout::{COMPOSITOR_LAYOUT, HELLO_LAYOUT, INIT_LAYOUT, SH_LAYOUT, TERMINAL_LAYOUT};
 
 /// The embedded userspace programs, baked into the kernel image
 /// by `build.rs` (which looks in the riscv64 target dir for a
@@ -90,6 +90,8 @@ pub use super::layout::{HELLO_LAYOUT, INIT_LAYOUT, SH_LAYOUT};
 pub static HELLO_ELF: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/hello"));
 pub static SH_ELF: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/sh"));
 pub static INIT_ELF: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/init"));
+pub static COMPOSITOR_ELF: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/compositor"));
+pub static TERMINAL_ELF: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/terminal"));
 
 /// `sstatus.SUM` (bit 18): S-mode may access user pages.
 const SSTATUS_SUM: usize = 1 << 18;
@@ -210,6 +212,8 @@ pub fn is_user_buffer(ptr: u64, len: usize) -> bool {
 static SPAWN_PROGRAMS: &[(&str, &[u8], &UserLayout)] = &[
     ("hello", HELLO_ELF, &HELLO_LAYOUT),
     ("sh", SH_ELF, &SH_LAYOUT),
+    ("compositor", COMPOSITOR_ELF, &COMPOSITOR_LAYOUT),
+    ("terminal", TERMINAL_ELF, &TERMINAL_LAYOUT),
 ];
 
 /// Look a program up by name (exact, case-sensitive). Unknown is

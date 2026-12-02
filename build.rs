@@ -66,4 +66,6 @@ fn main() {
     embed(&out, "hello", "rustos-hello", "hello");
     embed(&out, "sh", "rustos-sh", "sh");
     embed(&out, "init", "rustos-init", "init");
+    embed(&out, "compositor", "rustos-compositor", "compositor");
+    embed(&out, "terminal", "rustos-terminal", "terminal");
 }
